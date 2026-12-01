@@ -29,14 +29,71 @@ interface ReceivedDelivery {
 
 const testCursorResume = process.argv.includes("--test-cursor-resume");
 
-async function triggerTrivialThread(prompt: string): Promise<string | undefined> {
-  const proc = Bun.spawn(
-    ["t3", "thread", "start", process.cwd(), prompt, "--wait", "--json"],
-    {
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+function getArgValue(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && process.argv[idx + 1]) return process.argv[idx + 1];
+  const prefix = `${flag}=`;
+  const found = process.argv.find((a) => a.startsWith(prefix));
+  return found ? found.slice(prefix.length) : undefined;
+}
+
+async function resolveProjectTarget(mcpUrl: string, token?: string): Promise<string> {
+  const explicit = getArgValue("--project") ?? process.env.E2E_PROJECT;
+  if (explicit) return explicit;
+
+  // Query t3_project_list over MCP to pick cwd's project or the "No project" scratch workspace.
+  try {
+    const res = await fetch(mcpUrl, {
+      method: "POST",
+      headers: {
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+        "mcp-protocol-version": "2026-07-28",
+        "mcp-method": "tools/call",
+        "mcp-name": "t3_project_list",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "t3_project_list",
+          arguments: {},
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": { name: "t3-relay-e2e", version: "0.1.0" },
+          },
+        },
+      }),
+    });
+    const body = (await res.json()) as {
+      result?: { structuredContent?: { projects?: Array<{ id: string; workspaceRoot?: string; title?: string }> } };
+    };
+    const projects = body.result?.structuredContent?.projects ?? [];
+    const cwdMatch = projects.find((p) => p.workspaceRoot === process.cwd());
+    if (cwdMatch) return cwdMatch.id;
+    const scratch = projects.find((p) => p.workspaceRoot?.endsWith("/.t3/scratch") || p.title === "No project");
+    if (scratch) return scratch.id;
+    if (projects[0]) return projects[0].id;
+  } catch {
+    // Fall back to ~/.t3/scratch
+  }
+  return path.join(os.homedir(), ".t3", "scratch");
+}
+
+async function triggerTrivialThread(project: string, prompt: string): Promise<string | undefined> {
+  const args = ["t3", "thread", "start", project, prompt, "--title", "t3-relay e2e test", "--wait", "--json"];
+  const provider = getArgValue("--provider") ?? process.env.E2E_PROVIDER;
+  const model = getArgValue("--model") ?? process.env.E2E_MODEL;
+  if (provider && model) {
+    args.push("--provider", provider, "--model", model);
+  }
+  const proc = Bun.spawn(args, {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -85,7 +142,11 @@ async function main(): Promise<void> {
     req.on("end", () => {
       const rawBody = Buffer.concat(chunks).toString("utf8");
       const sig = String(req.headers["x-relay-signature"] ?? "");
-      const signatureValid = verifySignature(rawBody, testSecret, sig);
+      const hubSig = String(req.headers["x-hub-signature-256"] ?? "");
+      const signatureValid =
+        verifySignature(rawBody, testSecret, sig) &&
+        hubSig === sig &&
+        verifySignature(rawBody, testSecret, hubSig);
       const event = JSON.parse(rawBody) as OutboundRelayEvent;
       received.push({
         receivedAt: new Date().toISOString(),
@@ -140,6 +201,9 @@ async function main(): Promise<void> {
     const eventTypes = await probe.listEvents();
     console.log(`[e2e] Discovered ${eventTypes.length} event types: ${eventTypes.map((e) => e.name).join(", ")}`);
 
+    const project = await resolveProjectTarget(baseConfig.t3McpUrl, baseConfig.t3McpToken);
+    console.log(`[e2e] Using T3 project target: ${project}`);
+
     // Phase 1: live thread.run_settled
     const first = makeRelay();
     first.relay.start();
@@ -152,7 +216,7 @@ async function main(): Promise<void> {
     await Bun.sleep(1_000);
 
     console.log("[e2e] Phase 1: triggering trivial T3 thread for live thread.run_settled...");
-    const threadId1 = await triggerTrivialThread("Reply with only the single word: pong");
+    const threadId1 = await triggerTrivialThread(project, "Reply with only the single word: pong");
     console.log(`[e2e] Phase 1 thread finished (threadId=${threadId1 ?? "unknown"})`);
 
     const match1 = await waitFor(
@@ -177,7 +241,7 @@ async function main(): Promise<void> {
       console.log("[e2e] Persisted state before downtime:", fs.readFileSync(stateFile, "utf8").trim());
 
       const beforeCount = received.length;
-      const threadId2 = await triggerTrivialThread("Reply with only the single word: resumed");
+      const threadId2 = await triggerTrivialThread(project, "Reply with only the single word: resumed");
       console.log(`[e2e] Phase 2 thread finished while relay was STOPPED (threadId=${threadId2 ?? "unknown"})`);
 
       console.log("[e2e] Restarting relay with the same state file...");
