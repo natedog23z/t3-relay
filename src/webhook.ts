@@ -146,6 +146,7 @@ export class WebhookForwarder {
             "content-type": "application/json",
             "user-agent": "t3-relay/0.1.0",
             "x-relay-signature": signature,
+            "x-hub-signature-256": signature,
             "x-relay-event-id": event.eventId,
             "x-relay-event-type": event.type,
           },

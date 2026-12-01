@@ -8,7 +8,7 @@ Small, always-on macOS service (Bun + TypeScript, zero runtime dependencies) tha
 - **Full scope**: Subscribes to all projects/threads/workflows with `includeSubagentChildren: true` (or narrows via optional `EVENT_TYPES` allowlist).
 - **Stream-first + poll fallback**: Prefers `events/stream` (SSE with SEP-3415 heartbeat watchdog) and falls back to `events/poll` every 15s if streaming fails, with exponential backoff up to 60s on network loss or T3 restarts.
 - **Crash-safe cursor resume & gap detection**: Atomically persists per-event-type cursors and recent `eventId`s to `~/.local/state/t3-relay/state.json`. If T3 reports `truncated: true`, emits a synthetic `relay.gap` event so the bot knows to reconcile thread state.
-- **Reliable signed delivery**: Signs raw JSON body with HMAC-SHA256 (`X-Relay-Signature: sha256=<hex>`), deduplicates by `eventId`, retries non-2xx/network errors with backoff up to ~10 minutes, and writes exhausted failures to `dead-letter.ndjson` (never drops silently).
+- **Reliable signed delivery**: Signs raw JSON body with HMAC-SHA256 (`X-Relay-Signature: sha256=<hex>` and `X-Hub-Signature-256: sha256=<hex>`), deduplicates by `eventId`, retries non-2xx/network errors with backoff up to ~10 minutes, and writes exhausted failures to `dead-letter.ndjson` (never drops silently).
 - **Always-on macOS LaunchAgent**: Runs via `com.natef.t3-relay` (`RunAtLoad`, `KeepAlive`) and logs to `~/Library/Logs/t3-relay.log` with built-in size rotation (10 MiB × 5 files).
 
 ## Requirements

@@ -447,16 +447,18 @@ describe("end-to-end relay behavior with mock SEP-3415 server", () => {
     const mcp = new MockT3McpServer();
     const mcpUrl = await mcp.listen();
 
-    const received: Array<{ event: OutboundRelayEvent; sigValid: boolean }> = [];
+    const received: Array<{ event: OutboundRelayEvent; sigValid: boolean; hubSigValid: boolean }> = [];
     const webhookServer = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
         const raw = Buffer.concat(chunks).toString("utf8");
         const sig = String(req.headers["x-relay-signature"] ?? "");
+        const hubSig = String(req.headers["x-hub-signature-256"] ?? "");
         received.push({
           event: JSON.parse(raw) as OutboundRelayEvent,
           sigValid: verifySignature(raw, secret, sig),
+          hubSigValid: hubSig === sig && verifySignature(raw, secret, hubSig),
         });
         res.writeHead(200);
         res.end("ok");
@@ -509,7 +511,7 @@ describe("end-to-end relay behavior with mock SEP-3415 server", () => {
       mcp.publish("thread.needs_input", { threadId: "t1", kind: "question" });
 
       await waitFor(() => (received.length >= 2 ? true : undefined));
-      expect(received.every((r) => r.sigValid)).toBe(true);
+      expect(received.every((r) => r.sigValid && r.hubSigValid)).toBe(true);
       expect(received.map((r) => r.event.type).sort()).toEqual([
         "thread.needs_input",
         "thread.run_settled",
