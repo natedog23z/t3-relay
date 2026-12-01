@@ -1,0 +1,19 @@
+{
+  "name": "t3-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Always-on macOS relay forwarding T3 Code MCP Events (SEP-3415) to a Grok Bot webhook",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "dry-run": "bun run src/index.ts --dry-run",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "e2e": "bun run scripts/e2e-test.ts",
+    "e2e:resume": "bun run scripts/e2e-test.ts --test-cursor-resume"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}

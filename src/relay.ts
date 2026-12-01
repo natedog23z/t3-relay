@@ -1,0 +1,560 @@
+import * as crypto from "node:crypto";
+import type { RelayConfig } from "./config.ts";
+import type { RotatingLogger } from "./logger.ts";
+import {
+  McpEventsClient,
+  McpRpcError,
+  type McpEventOccurrence,
+  type McpEventTypeDescriptor,
+} from "./mcpClient.ts";
+import type { StateStore } from "./state.ts";
+import type { OutboundRelayEvent, WebhookForwarder } from "./webhook.ts";
+
+interface GapDetail {
+  readonly eventType: string;
+  readonly previousCursor: string | null;
+  readonly newCursor: string | null;
+}
+
+export function buildSubscriptionArguments(
+  descriptor: McpEventTypeDescriptor,
+): Record<string, unknown> {
+  const properties = descriptor.inputSchema?.properties;
+  if (!properties || Object.prototype.hasOwnProperty.call(properties, "includeSubagentChildren")) {
+    return { includeSubagentChildren: true };
+  }
+  return {};
+}
+
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function jitteredBackoff(attempt: number, maxMs: number): number {
+  const base = Math.min(1_000 * 2 ** Math.min(attempt, 10), maxMs);
+  const jitter = 0.8 + Math.random() * 0.4;
+  return Math.min(Math.round(base * jitter), maxMs);
+}
+
+export interface RelayDependencies {
+  readonly config: RelayConfig;
+  readonly client: McpEventsClient;
+  readonly state: StateStore;
+  readonly forwarder: WebhookForwarder;
+  readonly logger: RotatingLogger;
+}
+
+export class T3Relay {
+  private readonly config: RelayConfig;
+  private readonly client: McpEventsClient;
+  private readonly state: StateStore;
+  private readonly forwarder: WebhookForwarder;
+  private readonly logger: RotatingLogger;
+
+  private readonly stopController = new AbortController();
+  private readonly workers = new Map<string, { controller: AbortController; promise: Promise<void> }>();
+  private discoveryLoopPromise: Promise<void> | null = null;
+  private pendingGaps: GapDetail[] = [];
+  private gapFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private gapFlushPromise: Promise<void> = Promise.resolve();
+  private started = false;
+
+  constructor(deps: RelayDependencies) {
+    this.config = deps.config;
+    this.client = deps.client;
+    this.state = deps.state;
+    this.forwarder = deps.forwarder;
+    this.logger = deps.logger;
+  }
+
+  get activeEventTypes(): ReadonlyArray<string> {
+    return Array.from(this.workers.keys());
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    this.logger.info("starting t3-relay", {
+      t3McpUrl: this.config.t3McpUrl,
+      machine: this.config.machineName,
+      dryRun: this.config.dryRun,
+      eventTypesAllowlist: this.config.eventTypesAllowlist
+        ? Array.from(this.config.eventTypesAllowlist)
+        : "all",
+      stateFile: this.config.stateFile,
+    });
+    this.discoveryLoopPromise = this.runDiscoveryLoop();
+  }
+
+  async stop(): Promise<void> {
+    if (!this.started) return;
+    this.logger.info("stopping t3-relay");
+    if (this.gapFlushTimer) {
+      clearTimeout(this.gapFlushTimer);
+      this.gapFlushTimer = null;
+    }
+    this.stopController.abort();
+    for (const worker of this.workers.values()) {
+      worker.controller.abort();
+    }
+    const allPromises: Array<Promise<unknown>> = [
+      this.discoveryLoopPromise ?? Promise.resolve(),
+      this.gapFlushPromise,
+      ...Array.from(this.workers.values()).map((w) => w.promise),
+    ];
+    await Promise.allSettled(allPromises);
+    this.workers.clear();
+    this.logger.info("t3-relay stopped");
+  }
+
+  async waitUntilStopped(): Promise<void> {
+    if (this.discoveryLoopPromise) {
+      await this.discoveryLoopPromise;
+    }
+    await Promise.allSettled(Array.from(this.workers.values()).map((w) => w.promise));
+  }
+
+  private async runDiscoveryLoop(): Promise<void> {
+    let failureAttempt = 0;
+
+    while (!this.stopController.signal.aborted) {
+      try {
+        const discovered = await this.client.discover(this.stopController.signal);
+        if (!discovered.supportsEventsExtension) {
+          this.logger.warn(
+            "T3 MCP server did not advertise io.modelcontextprotocol/events; attempting events/list anyway",
+            {
+              serverName: discovered.serverName,
+              serverVersion: discovered.serverVersion,
+            },
+          );
+        }
+
+        const eventTypes = await this.client.listEvents(this.stopController.signal);
+        failureAttempt = 0;
+
+        const selected = eventTypes.filter(
+          (evt) =>
+            this.config.eventTypesAllowlist === null ||
+            this.config.eventTypesAllowlist.has(evt.name),
+        );
+
+        this.reconcileWorkers(selected);
+
+        this.logger.info("event discovery complete", {
+          serverVersion: discovered.serverVersion,
+          discoveredCount: eventTypes.length,
+          subscribedEventTypes: selected.map((e) => e.name),
+        });
+
+        await sleepAbortable(this.config.discoveryIntervalMs, this.stopController.signal);
+      } catch (err) {
+        if (this.stopController.signal.aborted) break;
+
+        const delayMs = jitteredBackoff(failureAttempt++, this.config.maxReconnectBackoffMs);
+        if (err instanceof McpRpcError && err.isMethodNotFound) {
+          this.logger.error(
+            "T3 MCP server does not support events/list (-32601). Upgrade T3 Code to v0.1.13+ to enable MCP Events; retrying with backoff.",
+            { retryInMs: delayMs, rpcCode: err.rpcCode, error: err.message },
+          );
+        } else if (err instanceof McpRpcError && err.isForbidden) {
+          this.logger.error(
+            "T3 MCP authentication failed. Check T3_MCP_TOKEN in .env (must be an mcp-client bearer token with orchestration:read scope).",
+            { retryInMs: delayMs, httpStatus: err.httpStatus, error: err.message },
+          );
+        } else {
+          this.logger.warn("event discovery failed, retrying with backoff", {
+            retryInMs: delayMs,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+
+        await sleepAbortable(delayMs, this.stopController.signal);
+      }
+    }
+  }
+
+  private reconcileWorkers(descriptors: ReadonlyArray<McpEventTypeDescriptor>): void {
+    const wantedNames = new Set(descriptors.map((d) => d.name));
+
+    // Stop workers for event types that were removed.
+    for (const [name, worker] of this.workers.entries()) {
+      if (!wantedNames.has(name)) {
+        this.logger.info("stopping worker for removed event type", { eventType: name });
+        worker.controller.abort();
+        this.workers.delete(name);
+      }
+    }
+
+    // Start workers for newly discovered event types.
+    for (const descriptor of descriptors) {
+      if (this.workers.has(descriptor.name)) continue;
+      const controller = new AbortController();
+      const promise = this.runEventWorker(descriptor, controller.signal);
+      this.workers.set(descriptor.name, { controller, promise });
+    }
+  }
+
+  private async runEventWorker(
+    descriptor: McpEventTypeDescriptor,
+    workerSignal: AbortSignal,
+  ): Promise<void> {
+    const eventType = descriptor.name;
+    const args = buildSubscriptionArguments(descriptor);
+    const supportsPush = descriptor.delivery.includes("push");
+    const supportsPoll = descriptor.delivery.includes("poll");
+
+    let mode: "stream" | "poll" = supportsPush ? "stream" : "poll";
+    let pushPermanentlyUnsupported = !supportsPush;
+    let consecutiveStreamFailures = 0;
+    let pollCyclesSinceStreamAttempt = 0;
+    let backoffAttempt = 0;
+
+    this.logger.info("starting subscription worker", {
+      eventType,
+      mode,
+      arguments: args,
+      resumeCursor: this.state.getCursor(eventType),
+    });
+
+    while (!workerSignal.aborted && !this.stopController.signal.aborted) {
+      if (mode === "stream") {
+        let reachedActive = false;
+        const streamController = new AbortController();
+        const onStop = () => streamController.abort();
+        workerSignal.addEventListener("abort", onStop, { once: true });
+        this.stopController.signal.addEventListener("abort", onStop, { once: true });
+
+        let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+        let watchdogTriggered = false;
+        const resetWatchdog = (ms: number) => {
+          if (watchdogTimer) clearTimeout(watchdogTimer);
+          watchdogTimer = setTimeout(() => {
+            watchdogTriggered = true;
+            this.logger.warn("stream heartbeat watchdog expired, reconnecting", {
+              eventType,
+              watchdogMs: ms,
+            });
+            streamController.abort();
+          }, ms);
+        };
+
+        try {
+          const resumeCursor = this.state.getCursor(eventType);
+          // Initial connect watchdog: wait up to 3x requested heartbeat for notifications/events/active.
+          let watchdogMs = Math.max(this.config.heartbeatMs * 3, 15_000);
+          resetWatchdog(watchdogMs);
+
+          for await (const frame of this.client.streamEvents(
+            {
+              name: eventType,
+              arguments: args,
+              cursor: resumeCursor,
+              heartbeatMs: this.config.heartbeatMs,
+            },
+            streamController.signal,
+          )) {
+            if (workerSignal.aborted || this.stopController.signal.aborted) break;
+            resetWatchdog(watchdogMs);
+
+            if (frame.kind === "active") {
+              reachedActive = true;
+              backoffAttempt = 0;
+              consecutiveStreamFailures = 0;
+              watchdogMs = Math.max(frame.heartbeatMs * 3, 5_000);
+              resetWatchdog(watchdogMs);
+
+              this.logger.info("stream active", {
+                eventType,
+                cursor: frame.cursor,
+                truncated: frame.truncated,
+                heartbeatMs: frame.heartbeatMs,
+              });
+
+              if (frame.truncated) {
+                this.recordTruncationGap(eventType, resumeCursor, frame.cursor);
+              }
+              // Persist initial cursor when starting fresh (null) or resetting after truncation.
+              if (frame.cursor !== null && (resumeCursor === null || frame.truncated)) {
+                this.state.setCursor(eventType, frame.cursor);
+              }
+            } else if (frame.kind === "event") {
+              // Pause watchdog during potentially long webhook retry delivery so we don't abort healthy backpressure.
+              if (watchdogTimer) {
+                clearTimeout(watchdogTimer);
+                watchdogTimer = null;
+              }
+              await this.processOccurrence(eventType, frame.event, workerSignal);
+              resetWatchdog(watchdogMs);
+            } else if (frame.kind === "heartbeat") {
+              this.logger.debug("stream heartbeat", { eventType, cursor: frame.cursor });
+              if (frame.cursor !== null) {
+                this.state.setCursor(eventType, frame.cursor);
+              }
+            } else if (frame.kind === "error") {
+              this.logger.warn("recoverable stream event error", {
+                eventType,
+                error: frame.error,
+              });
+            } else if (frame.kind === "terminated") {
+              this.logger.warn("stream terminated by server", {
+                eventType,
+                error: frame.error,
+              });
+              break;
+            } else if (frame.kind === "complete") {
+              this.logger.info("stream closed gracefully by server, reconnecting", { eventType });
+              break;
+            }
+          }
+        } catch (err) {
+          if (workerSignal.aborted || this.stopController.signal.aborted) break;
+
+          if (watchdogTriggered) {
+            // Already logged; reconnect with backoff.
+          } else if (err instanceof McpRpcError && err.isUnsupported) {
+            pushPermanentlyUnsupported = true;
+            if (supportsPoll) {
+              this.logger.warn("events/stream unsupported by server; switching to events/poll", {
+                eventType,
+                error: err.message,
+              });
+              mode = "poll";
+              backoffAttempt = 0;
+              continue;
+            }
+          } else {
+            consecutiveStreamFailures += 1;
+            this.logger.warn("events/stream failed", {
+              eventType,
+              consecutiveStreamFailures,
+              error: err instanceof Error ? err.message : String(err),
+            });
+
+            // Fall back to events/poll if streaming fails before becoming active.
+            if (!reachedActive && supportsPoll && consecutiveStreamFailures >= 1) {
+              this.logger.warn("falling back to events/poll", {
+                eventType,
+                pollIntervalMs: this.config.pollIntervalMs,
+              });
+              mode = "poll";
+              pollCyclesSinceStreamAttempt = 0;
+              continue;
+            }
+          }
+        } finally {
+          if (watchdogTimer) clearTimeout(watchdogTimer);
+          workerSignal.removeEventListener("abort", onStop);
+          this.stopController.signal.removeEventListener("abort", onStop);
+        }
+
+        if (workerSignal.aborted || this.stopController.signal.aborted) break;
+        const delayMs = jitteredBackoff(backoffAttempt++, this.config.maxReconnectBackoffMs);
+        this.logger.info("reconnecting stream after backoff", { eventType, delayMs });
+        await sleepAbortable(delayMs, workerSignal);
+      } else {
+        // Poll fallback mode
+        try {
+          const resumeCursor = this.state.getCursor(eventType);
+          const page = await this.client.pollEvents(
+            {
+              name: eventType,
+              arguments: args,
+              cursor: resumeCursor,
+              maxEvents: 100,
+            },
+            workerSignal,
+          );
+          backoffAttempt = 0;
+
+          if (page.truncated) {
+            this.recordTruncationGap(eventType, resumeCursor, page.cursor);
+          }
+
+          let allHandled = true;
+          for (const occ of page.events) {
+            if (workerSignal.aborted || this.stopController.signal.aborted) {
+              allHandled = false;
+              break;
+            }
+            const ok = await this.processOccurrence(eventType, occ, workerSignal);
+            if (!ok) {
+              allHandled = false;
+              break;
+            }
+          }
+
+          if (allHandled && page.cursor !== null) {
+            this.state.setCursor(eventType, page.cursor);
+          }
+
+          if (page.hasMore && allHandled) {
+            continue;
+          }
+
+          pollCyclesSinceStreamAttempt += 1;
+          if (!pushPermanentlyUnsupported && pollCyclesSinceStreamAttempt >= 4) {
+            this.logger.info("retrying events/stream after poll fallback window", { eventType });
+            mode = "stream";
+            consecutiveStreamFailures = 0;
+            pollCyclesSinceStreamAttempt = 0;
+            continue;
+          }
+
+          await sleepAbortable(this.config.pollIntervalMs, workerSignal);
+        } catch (err) {
+          if (workerSignal.aborted || this.stopController.signal.aborted) break;
+          const delayMs = jitteredBackoff(backoffAttempt++, this.config.maxReconnectBackoffMs);
+          this.logger.warn("events/poll failed, backing off", {
+            eventType,
+            delayMs,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          await sleepAbortable(delayMs, workerSignal);
+        }
+      }
+    }
+  }
+
+  private async processOccurrence(
+    eventType: string,
+    occurrence: McpEventOccurrence,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (!this.state.beginDelivery(occurrence.eventId)) {
+      this.logger.info("duplicate event skipped", {
+        eventType,
+        eventId: occurrence.eventId,
+      });
+      if (occurrence.cursor !== undefined) {
+        this.state.setCursor(eventType, occurrence.cursor);
+      }
+      return true;
+    }
+
+    const outbound: OutboundRelayEvent = {
+      source: "t3-relay",
+      machine: this.config.machineName,
+      eventId: occurrence.eventId,
+      type: occurrence.name || eventType,
+      timestamp: occurrence.timestamp,
+      data: occurrence.data,
+    };
+
+    const result = await this.forwarder.forward(outbound, signal);
+
+    if (result.delivered) {
+      this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
+      return true;
+    }
+
+    if (signal.aborted || this.stopController.signal.aborted) {
+      // Shutdown mid-delivery: release in-flight claim without advancing cursor so restart replays it.
+      this.state.abortDelivery(occurrence.eventId);
+      return false;
+    }
+
+    // Retry window (~10 min) exhausted: never drop silently -> persist to dead-letter log and emit error.
+    this.state.appendDeadLetter({
+      failedAt: new Date().toISOString(),
+      reason: result.lastError ?? "delivery failed after max retry window",
+      attempts: result.attempts,
+      elapsedMs: result.elapsedMs,
+      payload: outbound,
+    });
+    this.logger.error("event written to dead-letter file after retry exhaustion", {
+      eventType,
+      eventId: occurrence.eventId,
+      deadLetterFile: this.config.deadLetterFile,
+      attempts: result.attempts,
+      elapsedMs: result.elapsedMs,
+      lastError: result.lastError,
+    });
+    // Record cursor progression so subsequent events are not permanently head-of-line blocked.
+    this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
+    return true;
+  }
+
+  private recordTruncationGap(
+    eventType: string,
+    previousCursor: string | null,
+    newCursor: string | null,
+  ): void {
+    this.logger.warn("T3 reported truncated cursor; scheduling synthetic relay.gap event", {
+      eventType,
+      previousCursor,
+      newCursor,
+    });
+
+    const existingIndex = this.pendingGaps.findIndex((g) => g.eventType === eventType);
+    const detail: GapDetail = { eventType, previousCursor, newCursor };
+    if (existingIndex !== -1) {
+      this.pendingGaps[existingIndex] = detail;
+    } else {
+      this.pendingGaps.push(detail);
+    }
+
+    if (this.config.gapCoalesceMs === 0) {
+      this.triggerGapFlush();
+      return;
+    }
+
+    if (!this.gapFlushTimer) {
+      this.gapFlushTimer = setTimeout(() => {
+        this.gapFlushTimer = null;
+        this.triggerGapFlush();
+      }, this.config.gapCoalesceMs);
+    }
+  }
+
+  private triggerGapFlush(): void {
+    const batch = this.pendingGaps;
+    if (batch.length === 0) return;
+    this.pendingGaps = [];
+
+    const now = new Date();
+    const gapEvent: OutboundRelayEvent = {
+      source: "t3-relay",
+      machine: this.config.machineName,
+      eventId: `gap_${now.getTime()}_${crypto.randomBytes(6).toString("hex")}`,
+      type: "relay.gap",
+      timestamp: now.toISOString(),
+      data: {
+        reason: "truncated",
+        message:
+          "T3 Code reported a truncated cursor (buffer overflow or server restart); re-check thread state.",
+        affectedEventTypes: batch.map((b) => b.eventType),
+        details: batch,
+      },
+    };
+
+    this.gapFlushPromise = this.gapFlushPromise.then(async () => {
+      if (this.stopController.signal.aborted) return;
+      const res = await this.forwarder.forward(gapEvent, this.stopController.signal);
+      if (!res.delivered && !this.stopController.signal.aborted) {
+        this.state.appendDeadLetter({
+          failedAt: new Date().toISOString(),
+          reason: res.lastError ?? "relay.gap delivery failed after max retry window",
+          attempts: res.attempts,
+          elapsedMs: res.elapsedMs,
+          payload: gapEvent,
+        });
+        this.logger.error("relay.gap event written to dead-letter file", {
+          eventId: gapEvent.eventId,
+          deadLetterFile: this.config.deadLetterFile,
+        });
+      }
+    });
+  }
+}
