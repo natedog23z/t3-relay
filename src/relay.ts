@@ -7,8 +7,10 @@ import {
   type McpEventOccurrence,
   type McpEventTypeDescriptor,
 } from "./mcpClient.ts";
+import { DeliveryDispatcher, type EventForwarder } from "./delivery.ts";
+import { LEGACY_TARGET_NAME, Router, type RoutingTable } from "./routing.ts";
 import type { StateStore } from "./state.ts";
-import type { OutboundRelayEvent, WebhookForwarder } from "./webhook.ts";
+import type { OutboundRelayEvent } from "./webhook.ts";
 
 interface GapDetail {
   readonly eventType: string;
@@ -51,15 +53,50 @@ export interface RelayDependencies {
   readonly config: RelayConfig;
   readonly client: McpEventsClient;
   readonly state: StateStore;
-  readonly forwarder: WebhookForwarder;
   readonly logger: RotatingLogger;
+  /** Multi-target delivery (per-project routing). */
+  readonly dispatcher?: DeliveryDispatcher;
+  readonly routing?: RoutingTable;
+  /** Legacy single-target mode: wrapped into a one-target dispatcher named "jake". */
+  readonly forwarder?: EventForwarder;
+}
+
+/** Wraps a single forwarder as the legacy one-target ("jake") routing setup. */
+export function singleTargetSetup(
+  config: RelayConfig,
+  state: StateStore,
+  forwarder: EventForwarder,
+  logger: RotatingLogger,
+): { routing: RoutingTable; dispatcher: DeliveryDispatcher } {
+  const routing: RoutingTable = {
+    source: "env",
+    targets: [
+      {
+        name: LEGACY_TARGET_NAME,
+        url: config.webhookUrl,
+        secret: undefined,
+        deadLetterFile: config.deadLetterFile,
+      },
+    ],
+    routes: new Map(),
+    defaultTargets: [LEGACY_TARGET_NAME],
+  };
+  const dispatcher = new DeliveryDispatcher(routing.targets, {
+    stateDir: state.stateDir,
+    maxRetryMs: config.deliveryMaxRetryMs,
+    logger,
+    persistEnabled: state.persistEnabled,
+    makeForwarder: () => forwarder,
+  });
+  return { routing, dispatcher };
 }
 
 export class T3Relay {
   private readonly config: RelayConfig;
   private readonly client: McpEventsClient;
   private readonly state: StateStore;
-  private readonly forwarder: WebhookForwarder;
+  readonly dispatcher: DeliveryDispatcher;
+  private readonly router: Router;
   private readonly logger: RotatingLogger;
 
   private readonly stopController = new AbortController();
@@ -67,15 +104,23 @@ export class T3Relay {
   private discoveryLoopPromise: Promise<void> | null = null;
   private pendingGaps: GapDetail[] = [];
   private gapFlushTimer: ReturnType<typeof setTimeout> | null = null;
-  private gapFlushPromise: Promise<void> = Promise.resolve();
   private started = false;
 
   constructor(deps: RelayDependencies) {
     this.config = deps.config;
     this.client = deps.client;
     this.state = deps.state;
-    this.forwarder = deps.forwarder;
     this.logger = deps.logger;
+    if (deps.dispatcher && deps.routing) {
+      this.dispatcher = deps.dispatcher;
+      this.router = new Router(deps.routing, deps.state);
+    } else if (deps.forwarder) {
+      const setup = singleTargetSetup(deps.config, deps.state, deps.forwarder, deps.logger);
+      this.dispatcher = setup.dispatcher;
+      this.router = new Router(setup.routing, deps.state);
+    } else {
+      throw new Error("T3Relay requires either dispatcher+routing or forwarder");
+    }
   }
 
   get activeEventTypes(): ReadonlyArray<string> {
@@ -93,7 +138,9 @@ export class T3Relay {
         ? Array.from(this.config.eventTypesAllowlist)
         : "all",
       stateFile: this.config.stateFile,
+      targets: this.dispatcher.targetNames,
     });
+    this.dispatcher.start();
     this.discoveryLoopPromise = this.runDiscoveryLoop();
   }
 
@@ -110,10 +157,10 @@ export class T3Relay {
     }
     const allPromises: Array<Promise<unknown>> = [
       this.discoveryLoopPromise ?? Promise.resolve(),
-      this.gapFlushPromise,
       ...Array.from(this.workers.values()).map((w) => w.promise),
     ];
     await Promise.allSettled(allPromises);
+    await this.dispatcher.stop();
     this.workers.clear();
     this.logger.info("t3-relay stopped");
   }
@@ -427,6 +474,13 @@ export class T3Relay {
     }
   }
 
+  /**
+   * Ingest: route the occurrence and durably enqueue it on each chosen target's queue, then
+   * advance the shared cursor. Delivery (retries, dead-letter) happens per target in
+   * DeliveryDispatcher, so a slow target never holds back ingest or other targets, and the
+   * on-disk queue preserves at-least-once delivery across restarts.
+   * Returns false only when shutting down before the event was queued.
+   */
   private async processOccurrence(
     eventType: string,
     occurrence: McpEventOccurrence,
@@ -443,6 +497,11 @@ export class T3Relay {
       return true;
     }
 
+    if (signal.aborted || this.stopController.signal.aborted) {
+      this.state.abortDelivery(occurrence.eventId);
+      return false;
+    }
+
     const outbound: OutboundRelayEvent = {
       source: "t3-relay",
       machine: this.config.machineName,
@@ -452,36 +511,23 @@ export class T3Relay {
       data: occurrence.data,
     };
 
-    const result = await this.forwarder.forward(outbound, signal);
-
-    if (result.delivered) {
-      this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
-      return true;
-    }
-
-    if (signal.aborted || this.stopController.signal.aborted) {
-      // Shutdown mid-delivery: release in-flight claim without advancing cursor so restart replays it.
+    try {
+      const decision = this.router.route(outbound);
+      const accepted = this.dispatcher.dispatch(outbound, decision.targets);
+      this.logger.debug("event routed", {
+        eventId: outbound.eventId,
+        type: outbound.type,
+        projectId: decision.projectId,
+        reason: decision.reason,
+        targets: decision.targets,
+        newlyQueued: accepted,
+      });
+    } catch (err) {
+      // Not queued everywhere: keep the cursor where it is so the event is replayed.
       this.state.abortDelivery(occurrence.eventId);
-      return false;
+      throw err;
     }
 
-    // Retry window (~10 min) exhausted: never drop silently -> persist to dead-letter log and emit error.
-    this.state.appendDeadLetter({
-      failedAt: new Date().toISOString(),
-      reason: result.lastError ?? "delivery failed after max retry window",
-      attempts: result.attempts,
-      elapsedMs: result.elapsedMs,
-      payload: outbound,
-    });
-    this.logger.error("event written to dead-letter file after retry exhaustion", {
-      eventType,
-      eventId: occurrence.eventId,
-      deadLetterFile: this.config.deadLetterFile,
-      attempts: result.attempts,
-      elapsedMs: result.elapsedMs,
-      lastError: result.lastError,
-    });
-    // Record cursor progression so subsequent events are not permanently head-of-line blocked.
     this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
     return true;
   }
@@ -539,22 +585,26 @@ export class T3Relay {
       },
     };
 
-    this.gapFlushPromise = this.gapFlushPromise.then(async () => {
-      if (this.stopController.signal.aborted) return;
-      const res = await this.forwarder.forward(gapEvent, this.stopController.signal);
-      if (!res.delivered && !this.stopController.signal.aborted) {
-        this.state.appendDeadLetter({
-          failedAt: new Date().toISOString(),
-          reason: res.lastError ?? "relay.gap delivery failed after max retry window",
-          attempts: res.attempts,
-          elapsedMs: res.elapsedMs,
-          payload: gapEvent,
-        });
-        this.logger.error("relay.gap event written to dead-letter file", {
-          eventId: gapEvent.eventId,
-          deadLetterFile: this.config.deadLetterFile,
-        });
-      }
-    });
+    // relay-level events fan out to EVERY target, each via its own durable queue.
+    const decision = this.router.route(gapEvent);
+    try {
+      this.dispatcher.dispatch(gapEvent, decision.targets);
+      this.logger.info("relay.gap queued for all targets", {
+        eventId: gapEvent.eventId,
+        targets: decision.targets,
+      });
+    } catch (err) {
+      this.state.appendDeadLetter({
+        failedAt: new Date().toISOString(),
+        reason: `relay.gap could not be queued: ${err instanceof Error ? err.message : String(err)}`,
+        attempts: 0,
+        elapsedMs: 0,
+        payload: gapEvent,
+      });
+      this.logger.error("relay.gap could not be queued; written to dead-letter file", {
+        eventId: gapEvent.eventId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 }

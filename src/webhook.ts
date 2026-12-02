@@ -29,6 +29,17 @@ export interface WebhookForwarderOptions {
   readonly logger: RotatingLogger;
   readonly dryRunOutput?: (line: string) => void;
   readonly fetchImpl?: typeof fetch;
+  /** Target name, included in log lines (never the URL or secret). */
+  readonly targetName?: string;
+}
+
+export interface ForwardOptions {
+  /**
+   * Absolute epoch-ms deadline for retries. Defaults to now + maxRetryMs. Queues pass
+   * enqueuedAt + maxRetryMs so a backlog behind a long outage fails fast (one attempt each)
+   * instead of waiting a full retry window per event.
+   */
+  readonly deadlineAt?: number;
 }
 
 export function signPayload(rawBody: string, secret: string): string {
@@ -83,6 +94,7 @@ export class WebhookForwarder {
   private readonly logger: RotatingLogger;
   private readonly dryRunOutput: (line: string) => void;
   private readonly fetchImpl: typeof fetch;
+  private readonly targetName: string | undefined;
 
   constructor(options: WebhookForwarderOptions) {
     this.webhookUrl = options.webhookUrl;
@@ -95,9 +107,18 @@ export class WebhookForwarder {
     this.logger = options.logger;
     this.dryRunOutput = options.dryRunOutput ?? ((line) => process.stdout.write(`${line}\n`));
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.targetName = options.targetName;
   }
 
-  async forward(event: OutboundRelayEvent, signal: AbortSignal): Promise<DeliveryResult> {
+  private logFields(fields: Record<string, unknown>): Record<string, unknown> {
+    return this.targetName ? { target: this.targetName, ...fields } : fields;
+  }
+
+  async forward(
+    event: OutboundRelayEvent,
+    signal: AbortSignal,
+    options: ForwardOptions = {},
+  ): Promise<DeliveryResult> {
     const rawBody = JSON.stringify(event);
 
     if (this.dryRun) {
@@ -107,15 +128,15 @@ export class WebhookForwarder {
       this.dryRunOutput(
         JSON.stringify({
           dryRun: true,
+          ...(this.targetName ? { target: this.targetName } : {}),
           signature,
           event,
         }),
       );
-      this.logger.info("dry-run captured event", {
-        eventId: event.eventId,
-        type: event.type,
-        timestamp: event.timestamp,
-      });
+      this.logger.info(
+        "dry-run captured event",
+        this.logFields({ eventId: event.eventId, type: event.type, timestamp: event.timestamp }),
+      );
       return { delivered: true, attempts: 1, elapsedMs: 0 };
     }
 
@@ -125,6 +146,7 @@ export class WebhookForwarder {
 
     const signature = signPayload(rawBody, this.webhookSecret);
     const startedAt = Date.now();
+    const deadlineAt = options.deadlineAt ?? startedAt + this.maxRetryMs;
     let attempts = 0;
     let backoffMs = this.initialBackoffMs;
     let lastStatus: number | undefined;
@@ -160,13 +182,16 @@ export class WebhookForwarder {
           // Consume response body so keep-alive connections can be reused cleanly.
           await response.arrayBuffer().catch(() => undefined);
           const elapsedMs = Date.now() - startedAt;
-          this.logger.info("forwarded event", {
-            eventId: event.eventId,
-            type: event.type,
-            status: response.status,
-            attempts,
-            elapsedMs,
-          });
+          this.logger.info(
+            "forwarded event",
+            this.logFields({
+              eventId: event.eventId,
+              type: event.type,
+              status: response.status,
+              attempts,
+              elapsedMs,
+            }),
+          );
           return { delivered: true, attempts, elapsedMs, lastStatus };
         }
 
@@ -197,16 +222,12 @@ export class WebhookForwarder {
       }
 
       const elapsedMs = Date.now() - startedAt;
-      const remainingMs = this.maxRetryMs - elapsedMs;
+      const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) {
-        this.logger.error("webhook delivery exhausted retry window", {
-          eventId: event.eventId,
-          type: event.type,
-          attempts,
-          elapsedMs,
-          lastStatus,
-          lastError,
-        });
+        this.logger.error(
+          "webhook delivery exhausted retry window",
+          this.logFields({ eventId: event.eventId, type: event.type, attempts, elapsedMs, lastStatus, lastError }),
+        );
         return { delivered: false, attempts, elapsedMs, lastStatus, lastError };
       }
 
@@ -214,15 +235,18 @@ export class WebhookForwarder {
       const desiredDelay = retryAfterMs ?? Math.round(backoffMs * jitter);
       const waitMs = Math.min(desiredDelay, remainingMs);
 
-      this.logger.warn("webhook delivery failed, retrying", {
-        eventId: event.eventId,
-        type: event.type,
-        attempts,
-        lastStatus,
-        lastError,
-        retryInMs: waitMs,
-        remainingMs,
-      });
+      this.logger.warn(
+        "webhook delivery failed, retrying",
+        this.logFields({
+          eventId: event.eventId,
+          type: event.type,
+          attempts,
+          lastStatus,
+          lastError,
+          retryInMs: waitMs,
+          remainingMs,
+        }),
+      );
 
       await sleepAbortable(waitMs, signal);
       backoffMs = Math.min(backoffMs * 2, this.maxBackoffMs);

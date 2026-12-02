@@ -9,6 +9,7 @@ Small, always-on macOS service (Bun + TypeScript, zero runtime dependencies) tha
 - **Stream-first + poll fallback**: Prefers `events/stream` (SSE with SEP-3415 heartbeat watchdog) and falls back to `events/poll` every 15s if streaming fails, with exponential backoff up to 60s on network loss or T3 restarts.
 - **Crash-safe cursor resume & gap detection**: Atomically persists per-event-type cursors and recent `eventId`s to `~/.local/state/t3-relay/state.json`. If T3 reports `truncated: true`, emits a synthetic `relay.gap` event so the bot knows to reconcile thread state.
 - **Reliable signed delivery**: Signs raw JSON body with HMAC-SHA256 (`X-Relay-Signature: sha256=<hex>` and `X-Hub-Signature-256: sha256=<hex>`), deduplicates by `eventId`, retries non-2xx/network errors with backoff up to ~10 minutes, and writes exhausted failures to `dead-letter.ndjson` (never drops silently).
+- **Per-project routing**: Optional `~/.config/t3-relay/routes.json` routes events by `projectId` to several webhook targets, each with a Keychain secret, its own durable retry queue and its own dead-letter file (see below).
 - **Always-on macOS LaunchAgent**: Runs via `com.natef.t3-relay` (`RunAtLoad`, `KeepAlive`) and logs to `~/Library/Logs/t3-relay.log` with built-in size rotation (10 MiB × 5 files).
 
 ## Requirements
@@ -69,6 +70,82 @@ bun run e2e
 # Also verifies cursor resume across relay stop -> thread completion -> restart:
 bun run e2e:resume
 ```
+
+## Per-project routing & cutover
+
+By default (no routes file) the relay behaves exactly as before: every event goes to one target
+named `jake`, built from `GROKBOT_WEBHOOK_URL` / `GROKBOT_WEBHOOK_SECRET` in `.env`.
+
+To send different projects to different webhooks, create `~/.config/t3-relay/routes.json`
+(`chmod 600`; override the path with `ROUTES_FILE`). It holds **no secrets**:
+
+```json
+{
+  "targets": [
+    { "name": "jake", "url": "https://…/webhook", "keychainService": "t3-relay-jake" },
+    { "name": "up",   "url": "https://…/webhook", "keychainService": "t3-relay-up" }
+  ],
+  "routes": {
+    "<projectId-A>": ["up"],
+    "<projectId-B>": ["jake", "up"]
+  },
+  "default": ["jake"]
+}
+```
+
+Each target's secret lives in the macOS login Keychain as a generic password under
+`keychainService`. The relay reads it at startup with
+`security find-generic-password -s <service> -w` and sends it as the `Authorization: Bearer` token
+and HMAC key (`X-Hub-Signature-256` / `X-Relay-Signature`). If a target's secret is missing, the
+relay refuses to start and names the target and service, never the value. When `routes.json`
+exists, the webhook URL and secret in `.env` are ignored.
+
+### How an event is routed
+
+1. `relay.*` events (for example `relay.gap`) go to **every** target.
+2. Otherwise the relay uses `data.projectId`. When that is null, it looks up the last known project
+   for `data.threadId`, then for `data.parentThreadId`. It learns this cache from events that do
+   carry a `projectId` and persists it in `state.json`.
+3. If `routes` has an entry for that project, the event goes to the targets listed there.
+   Otherwise it goes to `default`.
+
+### Delivery model
+
+Ingest and delivery are separate. Each event is routed and written to a durable queue per target
+(`~/.local/state/t3-relay/targets/<name>.json`). After every chosen target has the event on
+disk, the shared per-event-type cursor and the ingest dedup ring in `state.json` advance.
+Each target then delivers from its own queue, in order, with its own retries and backoff.
+A slow or down target only grows its own backlog. It never blocks other targets or the cursor.
+
+Delivery is at-least-once. Queues survive restarts, and each target keeps its own dedup ring by
+`eventId`. If an event can't be delivered within `DELIVERY_MAX_RETRY_MS` (default 10 min) of being
+queued, it goes to that target's dead-letter file and the queue moves on. A backlog behind a long
+outage therefore fails fast. The dead-letter files are
+`~/.local/state/t3-relay/dead-letter.<name>.ndjson` (legacy `.env` mode keeps
+`dead-letter.ndjson`).
+
+### Adding a target
+
+```sh
+./scripts/add-target.sh up https://example.com/webhook t3-relay-up
+# prompts for the secret (hidden input), stores it in the Keychain, upserts the target in routes.json
+```
+
+Then add `routes` entries and restart the relay with
+`launchctl kickstart -k gui/$(id -u)/com.natef.t3-relay`. To rotate a secret, run the script
+again with the same name and service. To store a secret by hand:
+`security add-generic-password -U -a t3-relay -s <service> -w` (it prompts, so the secret stays
+out of shell history).
+
+### Cutover checklist
+
+1. Add the new target with `add-target.sh`.
+2. Route the project to **both** targets (`"<projectId>": ["jake", "up"]`) and restart. Both
+   receive every event for that project, and each is deduped and retried independently.
+3. Watch `~/Library/Logs/t3-relay.log`. Each `forwarded event` line has a `target` field. Also check
+   `dead-letter.<name>.ndjson`.
+4. Once the new target looks right, change the route to `["up"]` and restart.
+5. To roll back, put `jake` back in the route, or delete `routes.json` to return to `.env` mode.
 
 ## LaunchAgent (`com.natef.t3-relay`)
 
