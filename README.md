@@ -73,6 +73,8 @@ bun run e2e:resume
 
 ## Per-project routing & cutover
 
+> Agents and GrokBot operators: see [docs/routing.md](docs/routing.md) for the full guide. It covers the receiver contract, delivery semantics, GrokBot target setup and troubleshooting.
+
 By default (no routes file) the relay behaves exactly as before: every event goes to one target
 named `jake`, built from `GROKBOT_WEBHOOK_URL` / `GROKBOT_WEBHOOK_SECRET` in `.env`.
 
