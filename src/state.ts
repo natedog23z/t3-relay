@@ -5,7 +5,13 @@ import * as path from "node:path";
 export interface PersistedState {
   version: 1;
   cursors: Record<string, string | null>;
+  /**
+   * Ingest dedup ring: eventIds already accepted into every target's durable delivery queue
+   * (before per-project routing existed this meant "delivered to the single webhook").
+   */
   recentEventIds: Array<{ id: string; at: number }>;
+  /** threadId -> last known projectId, used to route events whose data.projectId is null. */
+  threadProjects?: Record<string, string>;
   updatedAt: string;
 }
 
@@ -14,24 +20,45 @@ export interface DeadLetterRecord {
   readonly reason: string;
   readonly attempts: number;
   readonly elapsedMs: number;
+  readonly target?: string;
   readonly payload: unknown;
 }
 
 const MAX_RECENT_EVENT_IDS = 5_000;
+const MAX_THREAD_PROJECTS = 5_000;
+
+/** Atomically replaces `file` with `content` (tmp file + rename), mode 0600. */
+export function writeFileAtomic(file: string, content: string): void {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tmpPath, file);
+}
+
+export function appendDeadLetterFile(file: string, record: DeadLetterRecord): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+}
 
 /**
  * Crash-safe state store persisted atomically to disk.
- * Tracks per-event-type MCP cursors and a bounded set of recently delivered eventIds
- * so deduplication survives restarts.
+ * Tracks per-event-type MCP cursors, a bounded set of recently ingested eventIds (so
+ * deduplication survives restarts) and the threadId -> projectId routing cache.
+ * Per-target delivery state lives in TargetQueue files (see delivery.ts).
  */
 export class StateStore {
   private readonly stateFile: string;
   private readonly deadLetterFile: string;
-  private readonly persistEnabled: boolean;
+  readonly persistEnabled: boolean;
   private cursors: Record<string, string | null> = {};
   private recentOrder: Array<{ id: string; at: number }> = [];
   private recentSet = new Set<string>();
   private inFlight = new Set<string>();
+  private threadProjects = new Map<string, string>();
 
   constructor(options: {
     readonly stateFile: string;
@@ -42,6 +69,10 @@ export class StateStore {
     this.deadLetterFile = options.deadLetterFile;
     this.persistEnabled = options.persistEnabled ?? true;
     this.load();
+  }
+
+  get stateDir(): string {
+    return path.dirname(this.stateFile);
   }
 
   private load(): void {
@@ -69,6 +100,11 @@ export class StateStore {
       }
       this.trimRecent();
     }
+    if (parsed.threadProjects && typeof parsed.threadProjects === "object") {
+      for (const [threadId, projectId] of Object.entries(parsed.threadProjects)) {
+        if (typeof projectId === "string") this.threadProjects.set(threadId, projectId);
+      }
+    }
   }
 
   getCursor(eventType: string): string | null {
@@ -84,7 +120,7 @@ export class StateStore {
   }
 
   /**
-   * Attempts to claim an eventId for delivery. Returns false if already delivered or in flight.
+   * Attempts to claim an eventId for ingest. Returns false if already ingested or in flight.
    */
   beginDelivery(eventId: string): boolean {
     if (this.recentSet.has(eventId) || this.inFlight.has(eventId)) {
@@ -99,7 +135,8 @@ export class StateStore {
   }
 
   /**
-   * Marks an event delivered and advances the cursor for its eventType atomically on disk.
+   * Marks an event ingested (durably queued for all its targets) and advances the cursor for
+   * its eventType atomically on disk.
    */
   recordDelivered(eventType: string, eventId: string, cursor?: string | null): void {
     this.inFlight.delete(eventId);
@@ -124,13 +161,33 @@ export class StateStore {
     this.save();
   }
 
+  getThreadProject(threadId: string): string | null {
+    return this.threadProjects.get(threadId) ?? null;
+  }
+
+  /**
+   * Remembers threadId -> projectId (LRU-bounded). Persisted on the next save, which always
+   * happens right after ingest via recordDelivered.
+   */
+  rememberThreadProject(threadId: string, projectId: string): void {
+    if (this.threadProjects.get(threadId) === projectId) {
+      // Refresh recency.
+      this.threadProjects.delete(threadId);
+      this.threadProjects.set(threadId, projectId);
+      return;
+    }
+    this.threadProjects.delete(threadId);
+    this.threadProjects.set(threadId, projectId);
+    while (this.threadProjects.size > MAX_THREAD_PROJECTS) {
+      const oldest = this.threadProjects.keys().next().value;
+      if (oldest === undefined) break;
+      this.threadProjects.delete(oldest);
+    }
+  }
+
   appendDeadLetter(record: DeadLetterRecord): void {
     if (!this.persistEnabled) return;
-    fs.mkdirSync(path.dirname(this.deadLetterFile), { recursive: true });
-    fs.appendFileSync(this.deadLetterFile, `${JSON.stringify(record)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    appendDeadLetterFile(this.deadLetterFile, record);
   }
 
   private trimRecent(): void {
@@ -144,23 +201,13 @@ export class StateStore {
 
   private save(): void {
     if (!this.persistEnabled) return;
-    const dir = path.dirname(this.stateFile);
-    fs.mkdirSync(dir, { recursive: true });
-
     const payload: PersistedState = {
       version: 1,
       cursors: this.cursors,
       recentEventIds: this.recentOrder,
+      threadProjects: Object.fromEntries(this.threadProjects),
       updatedAt: new Date().toISOString(),
     };
-    const tmpPath = path.join(
-      dir,
-      `.${path.basename(this.stateFile)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
-    );
-    fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    fs.renameSync(tmpPath, this.stateFile);
+    writeFileAtomic(this.stateFile, `${JSON.stringify(payload, null, 2)}\n`);
   }
 }

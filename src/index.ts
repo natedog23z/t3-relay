@@ -2,7 +2,9 @@
 import { loadConfig } from "./config.ts";
 import { RotatingLogger, type LogLevel } from "./logger.ts";
 import { McpEventsClient } from "./mcpClient.ts";
+import { DeliveryDispatcher } from "./delivery.ts";
 import { T3Relay } from "./relay.ts";
+import { buildRoutingTable } from "./routing.ts";
 import { StateStore } from "./state.ts";
 import { WebhookForwarder } from "./webhook.ts";
 
@@ -105,20 +107,39 @@ async function main(): Promise<void> {
     token: config.t3McpToken,
   });
 
-  const forwarder = new WebhookForwarder({
-    webhookUrl: config.webhookUrl,
-    webhookSecret: config.webhookSecret,
-    dryRun: config.dryRun,
+  // Secrets are read from the Keychain here (routes.json mode) and never logged.
+  const routing = buildRoutingTable(config);
+  logger.info("delivery targets configured", {
+    source: routing.source,
+    routesFile: routing.source === "routes.json" ? config.routesFile : undefined,
+    targets: routing.targets.map((t) => t.name),
+    routedProjects: routing.routes.size,
+    defaultTargets: routing.defaultTargets,
+  });
+
+  const dispatcher = new DeliveryDispatcher(routing.targets, {
+    stateDir: state.stateDir,
     maxRetryMs: config.deliveryMaxRetryMs,
-    requestTimeoutMs: config.deliveryRequestTimeoutMs,
     logger,
+    persistEnabled: state.persistEnabled,
+    makeForwarder: (target) =>
+      new WebhookForwarder({
+        webhookUrl: target.url,
+        webhookSecret: target.secret,
+        dryRun: config.dryRun,
+        maxRetryMs: config.deliveryMaxRetryMs,
+        requestTimeoutMs: config.deliveryRequestTimeoutMs,
+        logger,
+        targetName: target.name,
+      }),
   });
 
   const relay = new T3Relay({
     config,
     client,
     state,
-    forwarder,
+    dispatcher,
+    routing,
     logger,
   });
 

@@ -19,6 +19,9 @@ export interface RelayConfig {
   readonly gapCoalesceMs: number;
   readonly stateFile: string;
   readonly deadLetterFile: string;
+  /** Per-project routing file (no secrets). When absent, .env provides one default target. */
+  readonly routesFile: string;
+  readonly hasRoutesFile: boolean;
   readonly logFile: string | undefined;
   readonly logMaxBytes: number;
   readonly logMaxFiles: number;
@@ -32,6 +35,7 @@ export interface LoadConfigOptions {
   readonly dryRun?: boolean;
   readonly stateFile?: string;
   readonly logFile?: string;
+  readonly routesFile?: string;
   readonly persistStateInDryRun?: boolean;
 }
 
@@ -143,7 +147,14 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
     throw new Error(`Invalid T3_MCP_URL: ${t3McpUrl}`);
   }
 
-  if (!dryRun) {
+  const routesFile = path.resolve(
+    expandHome(options.routesFile ?? get("ROUTES_FILE") ?? "~/.config/t3-relay/routes.json"),
+  );
+  const hasRoutesFile = fs.existsSync(routesFile);
+
+  // Legacy single-target mode: .env must supply the webhook (routes.json targets are validated
+  // in routing.ts, with secrets from the Keychain).
+  if (!dryRun && !hasRoutesFile) {
     if (!webhookUrl) {
       throw new Error("GROKBOT_WEBHOOK_URL is required (unless running with --dry-run)");
     }
@@ -223,6 +234,8 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
     gapCoalesceMs: readPositiveInt(get("GAP_COALESCE_MS"), 1_500, "GAP_COALESCE_MS", 0),
     stateFile,
     deadLetterFile,
+    routesFile,
+    hasRoutesFile,
     logFile,
     logMaxBytes: readPositiveInt(get("LOG_MAX_BYTES"), 10 * 1024 * 1024, "LOG_MAX_BYTES", 1024),
     logMaxFiles: readPositiveInt(get("LOG_MAX_FILES"), 5, "LOG_MAX_FILES", 1),
