@@ -89,6 +89,17 @@ describe("config & signing", () => {
     ).toEqual({ includeSubagentChildren: true });
 
     expect(
+      buildSubscriptionArguments(
+        {
+          name: "thread.run_settled",
+          delivery: ["push", "poll"],
+          inputSchema: { type: "object", properties: { includeSubagentChildren: { type: "boolean" } } },
+        },
+        new Set(["thread.run_settled"]),
+      ),
+    ).toEqual({ includeSubagentChildren: false });
+
+    expect(
       buildSubscriptionArguments({
         name: "custom.event",
         delivery: ["push"],
@@ -190,9 +201,12 @@ describe("end-to-end relay behavior with mock SEP-3415 server", () => {
       const relay1 = makeRelay();
       relay1.start();
 
-      // Wait until both event types have opened streams with includeSubagentChildren: true
+      // Wait until both event types have opened streams. Default config: run_settled is
+      // parent-only, needs_input still includes subagent children.
       await waitFor(() => (mcp.streamRequests.length >= 2 ? true : undefined));
-      expect(mcp.streamRequests.every((r) => r.args.includeSubagentChildren === true)).toBe(true);
+      for (const r of mcp.streamRequests) {
+        expect(r.args.includeSubagentChildren).toBe(r.name !== "thread.run_settled");
+      }
 
       // Publish live events
       mcp.publish("thread.run_settled", { threadId: "t1", outcome: "completed" });
