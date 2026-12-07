@@ -18,12 +18,20 @@ interface GapDetail {
   readonly newCursor: string | null;
 }
 
+/**
+ * Subscription arguments for one event type. Subagent (child thread) events are included,
+ * except for the types in `parentOnlyTypes`: for those, only top-level threads are delivered.
+ * Default is `thread.run_settled` (see PARENT_ONLY_EVENT_TYPES in config.ts), so routine
+ * "child finished" turns (builders, QA, the parent going to sleep for a child) don't wake the bot,
+ * while a child's `thread.needs_input` still does.
+ */
 export function buildSubscriptionArguments(
   descriptor: McpEventTypeDescriptor,
+  parentOnlyTypes: ReadonlySet<string> = new Set(),
 ): Record<string, unknown> {
   const properties = descriptor.inputSchema?.properties;
   if (!properties || Object.prototype.hasOwnProperty.call(properties, "includeSubagentChildren")) {
-    return { includeSubagentChildren: true };
+    return { includeSubagentChildren: !parentOnlyTypes.has(descriptor.name) };
   }
   return {};
 }
@@ -258,7 +266,7 @@ export class T3Relay {
     workerSignal: AbortSignal,
   ): Promise<void> {
     const eventType = descriptor.name;
-    const args = buildSubscriptionArguments(descriptor);
+    const args = buildSubscriptionArguments(descriptor, this.config.parentOnlyEventTypes);
     const supportsPush = descriptor.delivery.includes("push");
     const supportsPoll = descriptor.delivery.includes("poll");
 

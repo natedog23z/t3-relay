@@ -9,6 +9,8 @@ export interface RelayConfig {
   readonly webhookSecret: string | undefined;
   readonly allowInsecureWebhook: boolean;
   readonly eventTypesAllowlist: ReadonlySet<string> | null;
+  /** Event types subscribed without subagent children (default: thread.run_settled). */
+  readonly parentOnlyEventTypes: ReadonlySet<string>;
   readonly machineName: string;
   readonly pollIntervalMs: number;
   readonly heartbeatMs: number;
@@ -185,6 +187,16 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
         )
       : null;
 
+  // PARENT_ONLY_EVENT_TYPES: comma list; unset = "thread.run_settled"; set to empty to include
+  // subagent children for every type (the old behaviour).
+  const rawParentOnly = get("PARENT_ONLY_EVENT_TYPES");
+  const parentOnlyEventTypes = new Set(
+    (rawParentOnly ?? "thread.run_settled")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0),
+  );
+
   const stateFile = path.resolve(
     expandHome(options.stateFile ?? get("STATE_FILE") ?? "~/.local/state/t3-relay/state.json"),
   );
@@ -204,6 +216,7 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
     allowInsecureWebhook,
     eventTypesAllowlist:
       eventTypesAllowlist && eventTypesAllowlist.size > 0 ? eventTypesAllowlist : null,
+    parentOnlyEventTypes,
     machineName: get("MACHINE_NAME") ?? "mac-mini",
     pollIntervalMs: readPositiveInt(get("POLL_INTERVAL_MS"), 15_000, "POLL_INTERVAL_MS", 250),
     heartbeatMs: readPositiveInt(get("HEARTBEAT_MS"), 15_000, "HEARTBEAT_MS", 1_000),

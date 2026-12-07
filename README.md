@@ -5,7 +5,7 @@ Small, always-on macOS service (Bun + TypeScript, zero runtime dependencies) tha
 ## Features
 
 - **Dynamic event discovery**: Calls `events/list` at startup and periodically (every 5 min) instead of hardcoding event types, automatically subscribing to new types as T3 adds or enables them.
-- **Full scope**: Subscribes to all projects/threads/workflows with `includeSubagentChildren: true` (or narrows via optional `EVENT_TYPES` allowlist).
+- **Full scope, low noise**: Subscribes to all projects/threads/workflows (or narrows via optional `EVENT_TYPES` allowlist). Subagent child threads are included for every event type except those in `PARENT_ONLY_EVENT_TYPES` (default `thread.run_settled`), so routine "child finished" turns don't wake the bot while a child's `thread.needs_input` still does. Set `PARENT_ONLY_EVENT_TYPES=` (empty) for the old behaviour.
 - **Stream-first + poll fallback**: Prefers `events/stream` (SSE with SEP-3415 heartbeat watchdog) and falls back to `events/poll` every 15s if streaming fails, with exponential backoff up to 60s on network loss or T3 restarts.
 - **Crash-safe cursor resume & gap detection**: Atomically persists per-event-type cursors and recent `eventId`s to `~/.local/state/t3-relay/state.json`. If T3 reports `truncated: true`, emits a synthetic `relay.gap` event so the bot knows to reconcile thread state.
 - **Reliable signed delivery**: Signs raw JSON body with HMAC-SHA256 (`X-Relay-Signature: sha256=<hex>` and `X-Hub-Signature-256: sha256=<hex>`), deduplicates by `eventId`, retries non-2xx/network errors with backoff up to ~10 minutes, and writes exhausted failures to `dead-letter.ndjson` (never drops silently).
