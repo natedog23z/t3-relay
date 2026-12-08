@@ -3,8 +3,9 @@ title = "t3-relay gitleaks config"
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Allow non-secret macOS Keychain service names (t3-relay-<target>) in docs and tests"
+[[allowlists]]
+description = "Allow non-secret macOS Keychain service names (t3-relay-<target>) on keychainService lines"
+regexTarget = "line"
 regexes = [
-  '''"keychainService"\s*:\s*"t3-relay-[A-Za-z0-9_.-]+"''',
+  '''"?keychainService"?\s*:\s*"t3-relay-[A-Za-z0-9_.-]+"''',
 ]
