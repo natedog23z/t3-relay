@@ -32,6 +32,8 @@ T3 MCP events ──► ingest ──► Router ──► target queue "chief" �
 ## 2. Routing rules (in order)
 
 1. An event whose `type` starts with `relay.` (for example `relay.gap`) goes to **every** target.
+   `relay.tick` is the exception: it never goes through the router. The relay addresses each
+   tick to one active target directly (see section 4, "`relay.tick`").
 2. Otherwise the router resolves a project:
    - `data.projectId`, if it is a non-empty string;
    - else the last known project for `data.threadId`;
@@ -136,13 +138,54 @@ request sent to `chief`.
 
 Event types currently discovered from T3: `thread.run_settled`, `thread.needs_input`,
 `thread.input_resolved`, `thread.guest_request`, `thread.guest_request_resolved` and
-`pr.watch_wake`, plus the relay's own `relay.gap`. New T3 event types are picked up
+`pr.watch_wake`, plus the relay's own `relay.gap` and `relay.tick`. New T3 event types are picked up
 automatically every 5 minutes, so receivers must ignore types they don't know (and still return
 2xx).
 
 `relay.gap` means T3 reported a truncated cursor, after a buffer overflow or a T3 restart.
 Some events may be missing. The receiver should re-check the state of the threads it cares about
 (`data.affectedEventTypes`, `data.details`) instead of trusting its event history.
+
+### `relay.tick`
+
+`relay.tick` is a heartbeat that lets a receiver re-check the state it watches even when no T3
+event arrives (for example, a parent thread that stalled without settling).
+
+| Setting (`.env`) | Default | Meaning |
+| --- | --- | --- |
+| `RELAY_TICK_INTERVAL_MINUTES` | `30` | How often ticks are sent. Integer, `0` turns ticks off. |
+| `RELAY_TICK_ACTIVE_WINDOW_HOURS` | `6` | A target is active when a forwarded T3 event was delivered to it within this window. Integer, at least `1`. |
+
+- Every interval, each **active** target gets exactly one `relay.tick` in its own durable queue,
+  signed with its own secret and sent with the same headers as any other event. Idle targets get
+  nothing, and ticks are never fanned out to every target.
+- Activity means a successful (2xx) delivery of a forwarded T3 event. Ticks, `relay.gap` and
+  failed or dead-lettered deliveries do not count, so a target kept alive only by ticks, or one
+  whose receiver keeps failing, goes idle after the window.
+- Activity per target (last delivery time and project IDs seen) is kept in `state.json`
+  (`targetActivity`), so the window survives a relay restart.
+- `data` carries `target`, `projectIds` (sorted; the projects whose events reached this target
+  within the window, possibly empty), `lastActivityAt` (ISO time of the last counted delivery),
+  `activeWindowHours` and `intervalMinutes`. `eventId` is `tick_<epochMs>_<target>_<random>`.
+
+```json
+{
+  "source": "t3-relay",
+  "machine": "mac-mini",
+  "eventId": "tick_1767227400000_app_1a2b3c4d",
+  "type": "relay.tick",
+  "timestamp": "2026-01-01T00:30:00.000Z",
+  "data": {
+    "target": "app",
+    "projectIds": ["<projectId>"],
+    "lastActivityAt": "2026-01-01T00:12:04.000Z",
+    "activeWindowHours": 6,
+    "intervalMinutes": 30
+  }
+}
+```
+
+A receiver that does not use ticks should return 2xx and ignore them.
 
 ### Delivery semantics a receiver must handle
 
@@ -204,7 +247,7 @@ export function verifyRelayRequest(rawBody: string, headers: Headers, secret: st
 | --- | --- |
 | `~/.config/t3-relay/routes.json` | targets, routes and default (no secrets), mode 600 |
 | macOS login Keychain, service `t3-relay-<name>` | one webhook secret per target |
-| `~/.local/state/t3-relay/state.json` | per-event-type T3 cursors, the ingest dedup ring and the thread-to-project cache |
+| `~/.local/state/t3-relay/state.json` | per-event-type T3 cursors, the ingest dedup ring, the thread-to-project cache and per-target `relay.tick` activity (`targetActivity`) |
 | `~/.local/state/t3-relay/targets/<name>.json` | that target's pending queue and delivered/dead-lettered eventId ring |
 | `~/.local/state/t3-relay/dead-letter.<name>.ndjson` | events that target couldn't take within the retry window (`dead-letter.ndjson` in legacy mode) |
 | `~/Library/Logs/t3-relay.log` | JSON logs; delivery lines carry `target`, never URLs or secrets |
@@ -222,9 +265,11 @@ export function verifyRelayRequest(rawBody: string, headers: Headers, secret: st
 ## 8. Changing the code
 
 - Routing logic: `src/routing.ts` (`Router.route`, `buildRoutingTable`, `parseRoutesFile`).
+- `relay.tick`: `T3Relay.tick` in `src/relay.ts` (activity comes from the dispatcher's
+  `onDelivered` listener and is persisted by `StateStore` in `src/state.ts`).
 - Queues and retries: `src/delivery.ts`. Wire format and signing: `src/webhook.ts` (keep the
   body and headers unchanged; receivers depend on them).
 - Tests: `tests/routing.test.ts` (routing, fallback, fan-out, isolation, restart durability,
-  legacy mode), `tests/relay.test.ts`, and `tests/scripts.test.ts`. Run `bun test` and
-  `bunx tsc --noEmit`.
+  legacy mode), `tests/relay.test.ts` (including the `relay.tick` suite), and
+  `tests/scripts.test.ts`. Run `bun test` and `bunx tsc --noEmit`.
 - After deploying code changes, restart the LaunchAgent and confirm a 2xx line for each target.

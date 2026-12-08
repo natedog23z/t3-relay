@@ -67,6 +67,17 @@ export interface RelayDependencies {
   readonly routing?: RoutingTable;
   /** Legacy single-target mode: wrapped into a one-target dispatcher named "jake". */
   readonly forwarder?: EventForwarder;
+  /** Clock (epoch ms) for relay.tick activity and windows. Defaults to Date.now; tests fake it. */
+  readonly now?: () => number;
+}
+
+/** Synthetic heartbeat sent directly to each active target (never fanned out by the Router). */
+export const RELAY_TICK_TYPE = "relay.tick";
+
+function stringField(data: unknown, key: string): string | null {
+  if (!data || typeof data !== "object") return null;
+  const v = (data as Record<string, unknown>)[key];
+  return typeof v === "string" && v.length > 0 ? v : null;
 }
 
 /** Wraps a single forwarder as the legacy one-target ("jake") routing setup. */
@@ -112,6 +123,8 @@ export class T3Relay {
   private discoveryLoopPromise: Promise<void> | null = null;
   private pendingGaps: GapDetail[] = [];
   private gapFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly now: () => number;
   private started = false;
 
   constructor(deps: RelayDependencies) {
@@ -129,6 +142,31 @@ export class T3Relay {
     } else {
       throw new Error("T3Relay requires either dispatcher+routing or forwarder");
     }
+    this.now = deps.now ?? Date.now;
+    // Activity for relay.tick: only successful deliveries of forwarded T3 events count. relay.*
+    // events (relay.tick itself, relay.gap) never do, and failed/dead-lettered deliveries never
+    // reach this listener.
+    this.dispatcher.onDelivered((target, event) => {
+      if (event.type.startsWith("relay.")) return;
+      this.state.recordTargetActivity(target, this.projectIdOf(event.data), this.now());
+    });
+  }
+
+  /** True while the relay.tick interval timer is armed (diagnostics/tests). */
+  get tickTimerActive(): boolean {
+    return this.tickTimer !== null;
+  }
+
+  /** Project of a delivered event without touching the routing cache's recency. */
+  private projectIdOf(data: unknown): string | null {
+    const direct = stringField(data, "projectId");
+    if (direct) return direct;
+    const threadId = stringField(data, "threadId");
+    const parentThreadId = stringField(data, "parentThreadId");
+    return (
+      (threadId ? this.state.getThreadProject(threadId) : null) ??
+      (parentThreadId ? this.state.getThreadProject(parentThreadId) : null)
+    );
   }
 
   get activeEventTypes(): ReadonlyArray<string> {
@@ -149,6 +187,9 @@ export class T3Relay {
       targets: this.dispatcher.targetNames,
     });
     this.dispatcher.start();
+    if (this.config.tickIntervalMs > 0) {
+      this.tickTimer = setInterval(() => this.tick(), this.config.tickIntervalMs);
+    }
     this.discoveryLoopPromise = this.runDiscoveryLoop();
   }
 
@@ -158,6 +199,10 @@ export class T3Relay {
     if (this.gapFlushTimer) {
       clearTimeout(this.gapFlushTimer);
       this.gapFlushTimer = null;
+    }
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
     }
     this.stopController.abort();
     for (const worker of this.workers.values()) {
@@ -538,6 +583,58 @@ export class T3Relay {
 
     this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
     return true;
+  }
+
+  /**
+   * Queues one relay.tick on each active target: a target with at least one successful delivery
+   * of a forwarded (non-relay.*) event within the active window. Idle targets get nothing. Ticks
+   * are addressed to each target directly through its durable queue (same envelope, signing and
+   * headers as any event); they bypass the Router, so they never fan out like relay.gap.
+   * Runs every RELAY_TICK_INTERVAL_MINUTES; returns the targets a tick was queued for.
+   */
+  tick(): string[] {
+    if (this.stopController.signal.aborted) return [];
+    const nowMs = this.now();
+    const windowMs = this.config.tickActiveWindowMs;
+    const cutoff = nowMs - windowMs;
+    this.state.pruneTargetActivity(cutoff);
+
+    const queued: string[] = [];
+    for (const target of this.dispatcher.targetNames) {
+      const activity = this.state.getTargetActivity(target);
+      if (!activity || activity.lastDeliveredAt < cutoff) continue;
+
+      const projectIds = Array.from(activity.projects)
+        .filter(([, at]) => at >= cutoff)
+        .map(([projectId]) => projectId)
+        .sort();
+      const timestamp = new Date(nowMs).toISOString();
+      const tickEvent: OutboundRelayEvent = {
+        source: "t3-relay",
+        machine: this.config.machineName,
+        eventId: `tick_${nowMs}_${target}_${crypto.randomBytes(4).toString("hex")}`,
+        type: RELAY_TICK_TYPE,
+        timestamp,
+        data: {
+          target,
+          projectIds,
+          lastActivityAt: new Date(activity.lastDeliveredAt).toISOString(),
+          activeWindowHours: windowMs / 3_600_000,
+          intervalMinutes: this.config.tickIntervalMs / 60_000,
+        },
+      };
+      try {
+        if (this.dispatcher.dispatch(tickEvent, [target]).length > 0) queued.push(target);
+      } catch (err) {
+        this.logger.error("relay.tick could not be queued", {
+          target,
+          eventId: tickEvent.eventId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    this.logger.info("relay.tick", { queuedTargets: queued });
+    return queued;
   }
 
   private recordTruncationGap(
