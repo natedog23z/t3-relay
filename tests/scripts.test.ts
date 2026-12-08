@@ -54,7 +54,11 @@ describe("shell scripts", () => {
     expect(xml).toContain(`<string>${REPO_ROOT}/src/index.ts</string>`);
     expect(xml).toContain(`<string>${fakeHome}</string>`);
     expect(xml).toContain(`<string>${fakeHome}/Library/Logs/t3-relay.log</string>`);
-    expect(xml).not.toContain("/Users/");
+    const bunBin = spawnSync("which", ["bun"], { encoding: "utf8" }).stdout.trim();
+    const xmlWithoutRepoOrBun = xml
+      .replaceAll(REPO_ROOT, "<REPO_ROOT>")
+      .replaceAll(path.dirname(bunBin), "<BUN_DIR>");
+    expect(xmlWithoutRepoOrBun).not.toContain("/Users/");
   });
 
   it("install-launchagent.sh refuses to double-install when another t3-relay label is loaded", () => {
