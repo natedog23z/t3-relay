@@ -223,7 +223,7 @@ describe("routes.json loading", () => {
     expect(table.defaultTargets).toEqual([LEGACY_TARGET_NAME]);
     expect(table.targets).toEqual([
       {
-        name: "jake",
+        name: LEGACY_TARGET_NAME,
         url: "https://grok.example/hook",
         secret: "env-secret",
         deadLetterFile: config.deadLetterFile,

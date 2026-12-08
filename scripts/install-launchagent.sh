@@ -72,7 +72,7 @@ if [[ -d "$DST_DIR" ]]; then
     [[ -e "$plist" ]] || continue
     base="$(basename "$plist" .plist)"
     [[ "$base" == "$LABEL" ]] && continue
-    if [[ "$base" == *t3-relay* ]] || grep -q 't3-relay/src/index\.ts' "$plist" 2>/dev/null; then
+    if [[ "$base" == *t3-relay* ]] || grep -Eq 't3-relay/src/index\.ts|t3-relay\.log' "$plist" 2>/dev/null; then
       CONFLICTS+=("$base ($plist)")
     fi
   done
