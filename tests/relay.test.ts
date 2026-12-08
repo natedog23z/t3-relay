@@ -3,11 +3,13 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { loadConfig, parseDotEnv } from "../src/config.ts";
+import { loadConfig, parseDotEnv, type RelayConfig } from "../src/config.ts";
+import { DeliveryDispatcher } from "../src/delivery.ts";
 import { RotatingLogger } from "../src/logger.ts";
 import { McpEventsClient } from "../src/mcpClient.ts";
 import { MockT3McpServer, waitFor } from "./helpers.ts";
-import { buildSubscriptionArguments, T3Relay } from "../src/relay.ts";
+import { buildSubscriptionArguments, RELAY_TICK_TYPE, T3Relay } from "../src/relay.ts";
+import { buildRoutingTable, type RoutesFile } from "../src/routing.ts";
 import { StateStore } from "../src/state.ts";
 import { signPayload, verifySignature, WebhookForwarder, type OutboundRelayEvent } from "../src/webhook.ts";
 
@@ -484,6 +486,403 @@ describe("end-to-end relay behavior with mock SEP-3415 server", () => {
       await relay.stop();
     } finally {
       await mcp.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// relay.tick: synthetic heartbeat to targets with recent forwarded-event activity.
+// Everything goes through the real T3Relay -> DeliveryDispatcher -> WebhookForwarder path into
+// isolated local test webhooks (127.0.0.1, per-test secrets). The clock is faked via deps.now.
+// ---------------------------------------------------------------------------------------------
+
+interface TickReceiver {
+  url: string;
+  status: number;
+  requests: Array<{ raw: string; headers: http.IncomingHttpHeaders; event: OutboundRelayEvent }>;
+  close(): Promise<void>;
+}
+
+async function startTickReceiver(): Promise<TickReceiver> {
+  const r: TickReceiver = { url: "", status: 200, requests: [], close: async () => undefined };
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      if (r.status < 200 || r.status >= 300) {
+        res.writeHead(r.status);
+        res.end("unavailable");
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString("utf8");
+      r.requests.push({ raw, headers: req.headers, event: JSON.parse(raw) as OutboundRelayEvent });
+      res.writeHead(200);
+      res.end("ok");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("bind failed");
+  r.url = `http://127.0.0.1:${addr.port}/hook`;
+  r.close = async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  return r;
+}
+
+const TICK_SECRETS: Record<string, string> = {
+  "svc-alpha": "alpha-test-secret",
+  "svc-beta": "beta-test-secret",
+  "svc-idle": "idle-test-secret",
+};
+const TICK_T0 = Date.parse("2026-01-01T00:00:00.000Z");
+const HOUR = 3_600_000;
+
+describe("relay.tick", () => {
+  interface Harness {
+    dir: string;
+    mcp: MockT3McpServer;
+    receivers: Record<"alpha" | "beta" | "idle", TickReceiver>;
+    clock: { now: number };
+    makeRelay(overrides?: Partial<RelayConfig>, env?: Record<string, string>): T3Relay;
+    ticks(name: "alpha" | "beta" | "idle"): OutboundRelayEvent[];
+    close(): Promise<void>;
+  }
+
+  async function startHarness(): Promise<Harness> {
+    const dir = makeTempDir();
+    const mcp = new MockT3McpServer({ eventTypes: ["thread.run_settled"] });
+    const mcpUrl = await mcp.listen();
+    const receivers = {
+      alpha: await startTickReceiver(),
+      beta: await startTickReceiver(),
+      idle: await startTickReceiver(),
+    };
+    const routes: RoutesFile = {
+      targets: (["alpha", "beta", "idle"] as const).map((name) => ({
+        name,
+        url: receivers[name].url,
+        keychainService: `svc-${name}`,
+      })),
+      routes: { "proj-a1": ["alpha"], "proj-a2": ["alpha"], "proj-b": ["beta"] },
+      default: ["alpha"],
+    };
+    const routesFile = path.join(dir, "routes.json");
+    fs.writeFileSync(routesFile, JSON.stringify(routes));
+    const envFile = path.join(dir, "empty.env");
+    fs.writeFileSync(envFile, "");
+    const stateFile = path.join(dir, "state.json");
+    const clock = { now: TICK_T0 };
+    const relays: T3Relay[] = [];
+
+    const makeRelay = (overrides: Partial<RelayConfig> = {}, env: Record<string, string> = {}) => {
+      const logger = new RotatingLogger({ alsoConsole: false });
+      const config: RelayConfig = {
+        ...loadConfig({
+          envFile,
+          env: {
+            T3_MCP_URL: mcpUrl,
+            T3_MCP_TOKEN: mcp.token,
+            ROUTES_FILE: routesFile,
+            ALLOW_INSECURE_WEBHOOK: "true",
+            HEARTBEAT_MS: "2000",
+            POLL_INTERVAL_MS: "250",
+            ...env,
+          },
+          stateFile,
+        }),
+        ...overrides,
+      };
+      const routing = buildRoutingTable(config, { secretResolver: (svc) => TICK_SECRETS[svc] });
+      const state = new StateStore({ stateFile, deadLetterFile: config.deadLetterFile });
+      const dispatcher = new DeliveryDispatcher(routing.targets, {
+        stateDir: state.stateDir,
+        maxRetryMs: config.deliveryMaxRetryMs,
+        logger,
+        persistEnabled: true,
+        makeForwarder: (t) =>
+          new WebhookForwarder({
+            webhookUrl: t.url,
+            webhookSecret: t.secret,
+            dryRun: false,
+            maxRetryMs: config.deliveryMaxRetryMs,
+            requestTimeoutMs: 1_000,
+            initialBackoffMs: 30,
+            maxBackoffMs: 60,
+            logger,
+            targetName: t.name,
+          }),
+      });
+      const relay = new T3Relay({
+        config,
+        client: new McpEventsClient({ url: mcpUrl, token: mcp.token }),
+        state,
+        dispatcher,
+        routing,
+        logger,
+        now: () => clock.now,
+      });
+      relays.push(relay);
+      return relay;
+    };
+
+    return {
+      dir,
+      mcp,
+      receivers,
+      clock,
+      makeRelay,
+      ticks: (name) =>
+        receivers[name].requests.map((r) => r.event).filter((e) => e.type === RELAY_TICK_TYPE),
+      close: async () => {
+        for (const relay of relays) await relay.stop();
+        await mcp.close();
+        for (const r of Object.values(receivers)) await r.close();
+      },
+    };
+  }
+
+  /** Starts a relay, waits for its stream, publishes events and waits until each is delivered. */
+  async function deliver(
+    h: Harness,
+    relay: T3Relay,
+    events: Array<{ projectId: string; to: "alpha" | "beta" }>,
+  ): Promise<void> {
+    await waitFor(() => (h.mcp.streamRequests.length >= 1 ? true : undefined));
+    for (const e of events) {
+      const published = h.mcp.publish("thread.run_settled", {
+        projectId: e.projectId,
+        threadId: `t-${e.projectId}`,
+      });
+      await waitFor(() =>
+        h.receivers[e.to].requests.some((r) => r.event.eventId === published.eventId)
+          ? true
+          : undefined,
+      );
+    }
+    await relay.dispatcher.waitForIdle();
+  }
+
+  it("parses RELAY_TICK_INTERVAL_MINUTES / RELAY_TICK_ACTIVE_WINDOW_HOURS with 30 min / 6 h defaults", () => {
+    const base = {
+      T3_MCP_URL: "http://127.0.0.1:3773/mcp",
+      ROUTES_FILE: NO_ROUTES_FILE,
+      GROKBOT_WEBHOOK_URL: "https://example.com/hook",
+      GROKBOT_WEBHOOK_SECRET: "secret",
+    };
+    const defaults = loadConfig({ envFile: EMPTY_ENV_FILE, env: base });
+    expect(defaults.tickIntervalMs).toBe(30 * 60_000);
+    expect(defaults.tickActiveWindowMs).toBe(6 * HOUR);
+
+    const custom = loadConfig({
+      envFile: EMPTY_ENV_FILE,
+      env: { ...base, RELAY_TICK_INTERVAL_MINUTES: "0", RELAY_TICK_ACTIVE_WINDOW_HOURS: "12" },
+    });
+    expect(custom.tickIntervalMs).toBe(0);
+    expect(custom.tickActiveWindowMs).toBe(12 * HOUR);
+
+    for (const [key, value] of [
+      ["RELAY_TICK_INTERVAL_MINUTES", "-1"],
+      ["RELAY_TICK_INTERVAL_MINUTES", "1.5"],
+      ["RELAY_TICK_INTERVAL_MINUTES", "soon"],
+      ["RELAY_TICK_ACTIVE_WINDOW_HOURS", "0"],
+    ] as const) {
+      expect(() => loadConfig({ envFile: EMPTY_ENV_FILE, env: { ...base, [key]: value } })).toThrow(
+        new RegExp(key),
+      );
+    }
+  });
+
+  it("delivers one relay.tick to an active target listing its project IDs, and none to idle targets (no fan-out)", async () => {
+    const h = await startHarness();
+    try {
+      const relay = h.makeRelay();
+      relay.start();
+      await deliver(h, relay, [
+        { projectId: "proj-a1", to: "alpha" },
+        { projectId: "proj-a2", to: "alpha" },
+        { projectId: "proj-a1", to: "alpha" },
+      ]);
+
+      h.clock.now = TICK_T0 + 30 * 60_000;
+      expect(relay.tick()).toEqual(["alpha"]);
+      await waitFor(() => (h.ticks("alpha").length === 1 ? true : undefined));
+      await relay.dispatcher.waitForIdle();
+
+      const tick = h.ticks("alpha")[0]!;
+      expect(tick.source).toBe("t3-relay");
+      expect(tick.machine).toBe("mac-mini");
+      expect(tick.type).toBe("relay.tick");
+      expect(tick.timestamp).toBe(new Date(TICK_T0 + 30 * 60_000).toISOString());
+      expect(Object.keys(tick).sort()).toEqual(
+        ["data", "eventId", "machine", "source", "timestamp", "type"].sort(),
+      );
+      expect(tick.data).toEqual({
+        target: "alpha",
+        projectIds: ["proj-a1", "proj-a2"],
+        lastActivityAt: new Date(TICK_T0).toISOString(),
+        activeWindowHours: 6,
+        intervalMinutes: 30,
+      });
+
+      // Idle targets get nothing: unlike relay.gap, a tick is never fanned out to every target.
+      expect(h.receivers.beta.requests).toEqual([]);
+      expect(h.receivers.idle.requests).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("signs a tick and a normal event with the same header names and HMAC scheme, each over its own raw body", async () => {
+    const h = await startHarness();
+    try {
+      const relay = h.makeRelay();
+      relay.start();
+      await deliver(h, relay, [{ projectId: "proj-a1", to: "alpha" }]);
+      relay.tick();
+      await waitFor(() => (h.ticks("alpha").length === 1 ? true : undefined));
+
+      const normal = h.receivers.alpha.requests.find((r) => r.event.type === "thread.run_settled")!;
+      const tick = h.receivers.alpha.requests.find((r) => r.event.type === RELAY_TICK_TYPE)!;
+      const secret = TICK_SECRETS["svc-alpha"]!;
+      for (const req of [normal, tick]) {
+        const sig = String(req.headers["x-hub-signature-256"]);
+        expect(verifySignature(req.raw, secret, sig)).toBe(true);
+        expect(req.headers["x-relay-signature"]).toBe(sig);
+        expect(sig).toBe(signPayload(req.raw, secret));
+        expect(req.headers.authorization).toBe(`Bearer ${secret}`);
+        expect(req.headers["x-relay-event-id"]).toBe(req.event.eventId);
+        expect(req.headers["x-relay-event-type"]).toBe(req.event.type);
+        expect(req.headers["content-type"]).toBe("application/json");
+      }
+      // A signature is bound to its own body: the tick's does not verify the normal event.
+      expect(
+        verifySignature(normal.raw, secret, String(tick.headers["x-hub-signature-256"])),
+      ).toBe(false);
+      const headerNames = (r: typeof normal) =>
+        Object.keys(r.headers)
+          .filter((k) => k.startsWith("x-") || k === "authorization" || k === "content-type")
+          .sort();
+      expect(headerNames(tick)).toEqual(headerNames(normal));
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("sends ticks on the RELAY_TICK_INTERVAL timer, and clears the timer on stop", async () => {
+    const h = await startHarness();
+    try {
+      const relay = h.makeRelay({ tickIntervalMs: 100 });
+      relay.start();
+      expect(relay.tickTimerActive).toBe(true);
+      await deliver(h, relay, [{ projectId: "proj-a1", to: "alpha" }]);
+      await waitFor(() => (h.ticks("alpha").length >= 2 ? true : undefined));
+      await relay.stop();
+      expect(relay.tickTimerActive).toBe(false);
+      const count = h.ticks("alpha").length;
+      await Bun.sleep(300);
+      expect(h.ticks("alpha").length).toBe(count);
+      expect(h.ticks("idle")).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("sends no ticks when RELAY_TICK_INTERVAL_MINUTES=0", async () => {
+    const h = await startHarness();
+    try {
+      const relay = h.makeRelay({}, { RELAY_TICK_INTERVAL_MINUTES: "0" });
+      relay.start();
+      expect(relay.tickTimerActive).toBe(false);
+      await deliver(h, relay, [{ projectId: "proj-a1", to: "alpha" }]);
+      await Bun.sleep(300);
+      expect(h.ticks("alpha")).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("a failed (dead-lettered) delivery does not make a target active", async () => {
+    const h = await startHarness();
+    try {
+      h.receivers.beta.status = 500;
+      const relay = h.makeRelay({ deliveryMaxRetryMs: 1_000 });
+      relay.start();
+      await waitFor(() => (h.mcp.streamRequests.length >= 1 ? true : undefined));
+      h.mcp.publish("thread.run_settled", { projectId: "proj-b", threadId: "t-b" });
+      const deadLetter = path.join(h.dir, "dead-letter.beta.ndjson");
+      await waitFor(() => (fs.existsSync(deadLetter) ? true : undefined), 5_000);
+      await relay.dispatcher.waitForIdle();
+
+      h.receivers.beta.status = 200;
+      expect(relay.tick()).toEqual([]);
+      await Bun.sleep(150);
+      expect(h.ticks("beta")).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("keeps the activity window across a restart (state reload)", async () => {
+    const h = await startHarness();
+    try {
+      const relay1 = h.makeRelay();
+      relay1.start();
+      await deliver(h, relay1, [{ projectId: "proj-b", to: "beta" }]);
+      await relay1.stop();
+
+      const persisted = JSON.parse(fs.readFileSync(path.join(h.dir, "state.json"), "utf8"));
+      expect(persisted.targetActivity.beta).toEqual({
+        lastDeliveredAt: TICK_T0,
+        projects: { "proj-b": TICK_T0 },
+      });
+
+      h.clock.now = TICK_T0 + 5 * HOUR;
+      const relay2 = h.makeRelay();
+      relay2.start();
+      expect(relay2.tick()).toEqual(["beta"]);
+      await waitFor(() => (h.ticks("beta").length === 1 ? true : undefined));
+      expect((h.ticks("beta")[0]!.data as { projectIds: string[] }).projectIds).toEqual(["proj-b"]);
+
+      h.clock.now = TICK_T0 + 6 * HOUR + 60_000;
+      expect(relay2.tick()).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("ticks alone do not extend the window: a target kept alive only by ticks goes idle", async () => {
+    const h = await startHarness();
+    try {
+      const relay = h.makeRelay();
+      relay.start();
+      await deliver(h, relay, [{ projectId: "proj-a1", to: "alpha" }]);
+
+      // Every 30 minutes for 6 hours: each tick is delivered (2xx) but must not count as activity.
+      let delivered = 0;
+      for (let t = 30; t <= 6 * 60; t += 30) {
+        h.clock.now = TICK_T0 + t * 60_000;
+        expect(relay.tick()).toEqual(["alpha"]);
+        delivered += 1;
+        await waitFor(() => (h.ticks("alpha").length === delivered ? true : undefined));
+        await relay.dispatcher.waitForIdle();
+      }
+
+      h.clock.now = TICK_T0 + 6 * HOUR + 30 * 60_000;
+      expect(relay.tick()).toEqual([]);
+      await Bun.sleep(100);
+      expect(h.ticks("alpha").length).toBe(delivered);
+
+      // A new forwarded event reactivates the target, with only the projects seen in the window.
+      await deliver(h, relay, [{ projectId: "proj-a2", to: "alpha" }]);
+      expect(relay.tick()).toEqual(["alpha"]);
+      await waitFor(() => (h.ticks("alpha").length === delivered + 1 ? true : undefined));
+      expect((h.ticks("alpha").at(-1)!.data as { projectIds: string[] }).projectIds).toEqual([
+        "proj-a2",
+      ]);
+    } finally {
+      await h.close();
     }
   });
 });

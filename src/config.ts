@@ -19,6 +19,10 @@ export interface RelayConfig {
   readonly deliveryMaxRetryMs: number;
   readonly deliveryRequestTimeoutMs: number;
   readonly gapCoalesceMs: number;
+  /** relay.tick period in ms (RELAY_TICK_INTERVAL_MINUTES); 0 disables ticks. */
+  readonly tickIntervalMs: number;
+  /** A target is active when it had a forwarded event delivered within this window (ms). */
+  readonly tickActiveWindowMs: number;
   readonly stateFile: string;
   readonly deadLetterFile: string;
   /** Per-project routing file (no secrets). When absent, .env provides one default target. */
@@ -245,6 +249,20 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
       500,
     ),
     gapCoalesceMs: readPositiveInt(get("GAP_COALESCE_MS"), 1_500, "GAP_COALESCE_MS", 0),
+    tickIntervalMs:
+      readPositiveInt(
+        get("RELAY_TICK_INTERVAL_MINUTES"),
+        30,
+        "RELAY_TICK_INTERVAL_MINUTES",
+        0,
+      ) * 60_000,
+    tickActiveWindowMs:
+      readPositiveInt(
+        get("RELAY_TICK_ACTIVE_WINDOW_HOURS"),
+        6,
+        "RELAY_TICK_ACTIVE_WINDOW_HOURS",
+        1,
+      ) * 3_600_000,
     stateFile,
     deadLetterFile,
     routesFile,
