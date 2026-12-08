@@ -60,11 +60,11 @@ function evt(type: string, data: Record<string, unknown>, eventId?: string): Out
 
 const ROUTES: RoutesFile = {
   targets: [
-    { name: "jake", url: "https://jake.example/hook", keychainService: "t3-relay-jake" },
-    { name: "up", url: "https://up.example/hook", keychainService: "t3-relay-up" },
+    { name: "chief", url: "https://chief.example/hook", keychainService: "t3-relay-chief" },
+    { name: "app", url: "https://app.example/hook", keychainService: "t3-relay-app" },
   ],
-  routes: { "proj-up": ["up"], "proj-dual": ["jake", "up"] },
-  default: ["jake"],
+  routes: { "proj-app": ["app"], "proj-dual": ["chief", "app"] },
+  default: ["chief"],
 };
 
 function tableFor(routes: RoutesFile): RoutingTable {
@@ -137,30 +137,30 @@ describe("Router", () => {
 
   it("routes by data.projectId, including dual delivery", () => {
     const { router } = makeRouter();
-    expect(router.route(evt("thread.run_settled", { projectId: "proj-up", threadId: "t1" }))).toEqual({
-      targets: ["up"],
-      projectId: "proj-up",
+    expect(router.route(evt("thread.run_settled", { projectId: "proj-app", threadId: "t1" }))).toEqual({
+      targets: ["app"],
+      projectId: "proj-app",
       reason: "project",
     });
     expect(router.route(evt("thread.run_settled", { projectId: "proj-dual" })).targets).toEqual([
-      "jake",
-      "up",
+      "chief",
+      "app",
     ]);
   });
 
   it("falls back to the threadId / parentThreadId -> projectId cache when projectId is null", () => {
     const { router, state, dir } = makeRouter();
-    // Learn t-parent -> proj-up from an event that carries projectId.
-    router.route(evt("thread.run_settled", { projectId: "proj-up", threadId: "t-parent" }));
+    // Learn t-parent -> proj-app from an event that carries projectId.
+    router.route(evt("thread.run_settled", { projectId: "proj-app", threadId: "t-parent" }));
 
     const child = router.route(
       evt("thread.needs_input", { projectId: null, threadId: "t-child", parentThreadId: "t-parent" }),
     );
-    expect(child).toEqual({ targets: ["up"], projectId: "proj-up", reason: "thread-cache" });
+    expect(child).toEqual({ targets: ["app"], projectId: "proj-app", reason: "thread-cache" });
 
     // The child itself is now cached, so a later event with only threadId routes too.
     const later = router.route(evt("thread.run_settled", { projectId: null, threadId: "t-child" }));
-    expect(later.targets).toEqual(["up"]);
+    expect(later.targets).toEqual(["app"]);
 
     // The cache persists with state.
     state.recordDelivered("thread.run_settled", "evt_x", "c.1");
@@ -168,18 +168,18 @@ describe("Router", () => {
       stateFile: path.join(dir, "state.json"),
       deadLetterFile: path.join(dir, "dead-letter.ndjson"),
     });
-    expect(reloaded.getThreadProject("t-child")).toBe("proj-up");
-    expect(reloaded.getThreadProject("t-parent")).toBe("proj-up");
+    expect(reloaded.getThreadProject("t-child")).toBe("proj-app");
+    expect(reloaded.getThreadProject("t-parent")).toBe("proj-app");
   });
 
   it("uses the default targets when the project cannot be resolved or has no route", () => {
     const { router } = makeRouter();
     expect(router.route(evt("thread.run_settled", { projectId: null, threadId: "t-unknown" }))).toEqual(
-      { targets: ["jake"], projectId: null, reason: "default" },
+      { targets: ["chief"], projectId: null, reason: "default" },
     );
-    expect(router.route(evt("pr.watch_wake", {})).targets).toEqual(["jake"]);
+    expect(router.route(evt("pr.watch_wake", {})).targets).toEqual(["chief"]);
     expect(router.route(evt("thread.run_settled", { projectId: "proj-unrouted" }))).toEqual({
-      targets: ["jake"],
+      targets: ["chief"],
       projectId: "proj-unrouted",
       reason: "default",
     });
@@ -187,12 +187,12 @@ describe("Router", () => {
 
   it("fans relay.gap and other relay-level events out to every target", () => {
     const { router } = makeRouter();
-    expect(router.route(evt("relay.gap", { reason: "truncated", projectId: "proj-up" }))).toEqual({
-      targets: ["jake", "up"],
+    expect(router.route(evt("relay.gap", { reason: "truncated", projectId: "proj-app" }))).toEqual({
+      targets: ["chief", "app"],
       projectId: null,
       reason: "relay-level",
     });
-    expect(router.route(evt("relay.something_else", {})).targets).toEqual(["jake", "up"]);
+    expect(router.route(evt("relay.something_else", {})).targets).toEqual(["chief", "app"]);
   });
 });
 
@@ -247,13 +247,13 @@ describe("routes.json loading", () => {
         return `secret-for-${service}`;
       },
     });
-    expect(asked).toEqual(["t3-relay-jake", "t3-relay-up"]);
+    expect(asked).toEqual(["t3-relay-chief", "t3-relay-app"]);
     expect(table.source).toBe("routes.json");
     expect(table.targets.map((t) => [t.name, t.secret, path.basename(t.deadLetterFile)])).toEqual([
-      ["jake", "secret-for-t3-relay-jake", "dead-letter.jake.ndjson"],
-      ["up", "secret-for-t3-relay-up", "dead-letter.up.ndjson"],
+      ["chief", "secret-for-t3-relay-chief", "dead-letter.chief.ndjson"],
+      ["app", "secret-for-t3-relay-app", "dead-letter.app.ndjson"],
     ]);
-    expect(table.routes.get("proj-dual")).toEqual(["jake", "up"]);
+    expect(table.routes.get("proj-dual")).toEqual(["chief", "app"]);
   });
 
   it("fails startup naming the target (never the secret) when a Keychain secret is missing", () => {
@@ -262,11 +262,11 @@ describe("routes.json loading", () => {
     const config = loadConfig({ envFile: emptyEnvFile(dir), env: baseEnv(dir) });
     expect(() =>
       buildRoutingTable(config, {
-        secretResolver: (s) => (s === "t3-relay-jake" ? "present-secret" : undefined),
+        secretResolver: (s) => (s === "t3-relay-chief" ? "present-secret" : undefined),
       }),
-    ).toThrow(/up \(keychain service t3-relay-up\)/);
+    ).toThrow(/app \(keychain service t3-relay-app\)/);
     try {
-      buildRoutingTable(config, { secretResolver: (s) => (s === "t3-relay-jake" ? "present-secret" : undefined) });
+      buildRoutingTable(config, { secretResolver: (s) => (s === "t3-relay-chief" ? "present-secret" : undefined) });
     } catch (err) {
       expect(String(err)).not.toContain("present-secret");
     }
@@ -494,9 +494,9 @@ describe("end-to-end routing through T3Relay", () => {
 
   it("routes by projectId and parent thread, defaults the rest, and fans relay.gap to every target", async () => {
     const dir = makeTempDir();
-    const secrets = { "svc-jake": "jake-secret", "svc-up": "up-secret" };
-    const jake = await startReceiver("jake-secret");
-    const up = await startReceiver("up-secret");
+    const secrets = { "svc-chief": "chief-secret", "svc-app": "app-secret" };
+    const chief = await startReceiver("chief-secret");
+    const app = await startReceiver("app-secret");
 
     // Stale cursor from an old epoch -> T3 reports truncated -> relay.gap.
     fs.writeFileSync(
@@ -508,7 +508,7 @@ describe("end-to-end routing through T3Relay", () => {
       rejectStreamWithUnsupported: true,
     });
     const mcpUrl = await mcp.listen();
-    mcp.publish("thread.run_settled", { projectId: "proj-up", threadId: "t-parent" }, "e-up");
+    mcp.publish("thread.run_settled", { projectId: "proj-app", threadId: "t-parent" }, "e-app");
     mcp.publish(
       "thread.run_settled",
       { projectId: null, threadId: "t-child", parentThreadId: "t-parent" },
@@ -520,13 +520,13 @@ describe("end-to-end routing through T3Relay", () => {
     const { relay } = await runRelay({
       routes: {
         targets: [
-          { name: "jake", url: "", keychainService: "svc-jake" },
-          { name: "up", url: "", keychainService: "svc-up" },
+          { name: "chief", url: "", keychainService: "svc-chief" },
+          { name: "app", url: "", keychainService: "svc-app" },
         ],
-        routes: { "proj-up": ["up"], "proj-dual": ["jake", "up"] },
-        default: ["jake"],
+        routes: { "proj-app": ["app"], "proj-dual": ["chief", "app"] },
+        default: ["chief"],
       },
-      receivers: { jake, up },
+      receivers: { chief, app },
       secrets,
       mcp,
       mcpUrl,
@@ -536,45 +536,45 @@ describe("end-to-end routing through T3Relay", () => {
     try {
       const ids = (r: Receiver) => r.received.map((x) => x.event.eventId).filter((id) => id.startsWith("e-"));
       await waitFor(() =>
-        ids(up).length >= 3 &&
-        ids(jake).length >= 2 &&
-        up.received.some((x) => x.event.type === "relay.gap") &&
-        jake.received.some((x) => x.event.type === "relay.gap")
+        ids(app).length >= 3 &&
+        ids(chief).length >= 2 &&
+        app.received.some((x) => x.event.type === "relay.gap") &&
+        chief.received.some((x) => x.event.type === "relay.gap")
           ? true
           : undefined,
       );
-      expect(ids(up).sort()).toEqual(["e-child", "e-dual", "e-up"]);
-      expect(ids(jake).sort()).toEqual(["e-dual", "e-orphan"]);
+      expect(ids(app).sort()).toEqual(["e-app", "e-child", "e-dual"]);
+      expect(ids(chief).sort()).toEqual(["e-dual", "e-orphan"]);
       // Each target is signed with its own Keychain secret.
-      expect(up.received.every((x) => x.sigValid && x.auth === "Bearer up-secret")).toBe(true);
-      expect(jake.received.every((x) => x.sigValid && x.auth === "Bearer jake-secret")).toBe(true);
+      expect(app.received.every((x) => x.sigValid && x.auth === "Bearer app-secret")).toBe(true);
+      expect(chief.received.every((x) => x.sigValid && x.auth === "Bearer chief-secret")).toBe(true);
     } finally {
       await relay.stop();
       await mcp.close();
-      await jake.close();
-      await up.close();
+      await chief.close();
+      await app.close();
     }
   });
 
   it("advances the shared cursor while one target is down, then delivers its backlog on recovery", async () => {
     const dir = makeTempDir();
-    const jake = await startReceiver("jake-secret");
-    const up = await startReceiver("up-secret");
-    up.status = 503; // UP Manager is down
+    const chief = await startReceiver("chief-secret");
+    const app = await startReceiver("app-secret");
+    app.status = 503; // UP Manager is down
 
     const mcp = new MockT3McpServer({ eventTypes: ["thread.run_settled"] });
     const mcpUrl = await mcp.listen();
     const { relay, state, dispatcher } = await runRelay({
       routes: {
         targets: [
-          { name: "jake", url: "", keychainService: "svc-jake" },
-          { name: "up", url: "", keychainService: "svc-up" },
+          { name: "chief", url: "", keychainService: "svc-chief" },
+          { name: "app", url: "", keychainService: "svc-app" },
         ],
-        routes: { "proj-cutover": ["jake", "up"] },
-        default: ["jake"],
+        routes: { "proj-cutover": ["chief", "app"] },
+        default: ["chief"],
       },
-      receivers: { jake, up },
-      secrets: { "svc-jake": "jake-secret", "svc-up": "up-secret" },
+      receivers: { chief, app },
+      secrets: { "svc-chief": "chief-secret", "svc-app": "app-secret" },
       mcp,
       mcpUrl,
       dir,
@@ -586,22 +586,22 @@ describe("end-to-end routing through T3Relay", () => {
         mcp.publish("thread.run_settled", { projectId: "proj-cutover", threadId: `t${i}` }, `c-${i}`),
       );
 
-      await waitFor(() => (jake.received.length >= 3 ? true : undefined));
-      expect(jake.received.map((r) => r.event.eventId)).toEqual(["c-1", "c-2", "c-3"]);
-      // Shared ingest cursor moved past all three even though "up" has delivered nothing.
+      await waitFor(() => (chief.received.length >= 3 ? true : undefined));
+      expect(chief.received.map((r) => r.event.eventId)).toEqual(["c-1", "c-2", "c-3"]);
+      // Shared ingest cursor moved past all three even though "app" has delivered nothing.
       await waitFor(() => (state.getCursor("thread.run_settled") === `e1.${published.length}` ? true : undefined));
-      expect(up.received.length).toBe(0);
-      expect(dispatcher.queue("up")!.pending).toBe(3);
+      expect(app.received.length).toBe(0);
+      expect(dispatcher.queue("app")!.pending).toBe(3);
 
-      up.status = 200;
-      await waitFor(() => (up.received.length >= 3 ? true : undefined));
-      expect(up.received.map((r) => r.event.eventId)).toEqual(["c-1", "c-2", "c-3"]);
-      expect(jake.received.length).toBe(3);
+      app.status = 200;
+      await waitFor(() => (app.received.length >= 3 ? true : undefined));
+      expect(app.received.map((r) => r.event.eventId)).toEqual(["c-1", "c-2", "c-3"]);
+      expect(chief.received.length).toBe(3);
     } finally {
       await relay.stop();
       await mcp.close();
-      await jake.close();
-      await up.close();
+      await chief.close();
+      await app.close();
     }
   });
 });

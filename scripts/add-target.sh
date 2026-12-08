@@ -3,8 +3,11 @@
 # macOS login Keychain. The secret is read with a hidden prompt and never printed, written to
 # routes.json, or passed on a command line.
 #
+# If routes.json does not exist yet, it is initialized cleanly with this target as the default.
+#
 # Usage: scripts/add-target.sh <name> <url> <keychainService>
-# Env:   ROUTES_FILE (default ~/.config/t3-relay/routes.json)
+# Env:   ROUTES_FILE    (default ~/.config/t3-relay/routes.json)
+#        T3_RELAY_LABEL (default: auto-detected from ~/Library/LaunchAgents or com.t3workflow.t3-relay)
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -30,11 +33,6 @@ if [[ -z "$SERVICE" ]]; then
   echo "keychainService must not be empty" >&2
   exit 65
 fi
-if [[ ! -f "$ROUTES_FILE" ]]; then
-  echo "Routes file not found: $ROUTES_FILE" >&2
-  echo "Create it first (see README > Per-project routing) so the existing default target is kept." >&2
-  exit 66
-fi
 
 SECRET=""
 read -r -s -p "Webhook secret for target '$NAME' (input hidden): " SECRET
@@ -58,29 +56,54 @@ if ! security find-generic-password -s "$SERVICE" >/dev/null 2>&1; then
 fi
 echo "Stored secret in Keychain service: $SERVICE"
 
-# Upsert the target in routes.json (atomic replace, mode 600) and validate the result.
+# Initialize routes.json on first run, or upsert the target (atomic replace, mode 600) and validate.
+mkdir -p "$(dirname "$ROUTES_FILE")"
 T3R_NAME="$NAME" T3R_URL="$URL" T3R_SERVICE="$SERVICE" T3R_ROUTES_FILE="$ROUTES_FILE" T3R_REPO="$REPO_DIR" \
   bun -e '
     import * as fs from "node:fs";
     const { parseRoutesFile } = await import(`${process.env.T3R_REPO}/src/routing.ts`);
-    const file = process.env.T3R_ROUTES_FILE;
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    const target = { name: process.env.T3R_NAME, url: process.env.T3R_URL, keychainService: process.env.T3R_SERVICE };
+    const file = process.env.T3R_ROUTES_FILE!;
+    const target = {
+      name: process.env.T3R_NAME!,
+      url: process.env.T3R_URL!,
+      keychainService: process.env.T3R_SERVICE!,
+    };
+    const existed = fs.existsSync(file);
+    const data = existed
+      ? JSON.parse(fs.readFileSync(file, "utf8"))
+      : { targets: [], routes: {}, default: [target.name] };
     data.targets = Array.isArray(data.targets) ? data.targets : [];
-    const i = data.targets.findIndex((t) => t && t.name === target.name);
+    const i = data.targets.findIndex((t: { name?: string }) => t && t.name === target.name);
     if (i === -1) data.targets.push(target); else data.targets[i] = target;
+    if (!Array.isArray(data.default) || data.default.length === 0) {
+      data.default = [target.name];
+    }
     parseRoutesFile(data, file);
     const tmp = `${file}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
     fs.renameSync(tmp, file);
-    console.log(`${i === -1 ? "Added" : "Updated"} target "${target.name}" in ${file}`);
+    const action = !existed ? "Initialized" : i === -1 ? "Added" : "Updated";
+    console.log(`${action} target "${target.name}" in ${file}`);
   '
 chmod 600 "$ROUTES_FILE"
+
+DETECTED_LABEL="${T3_RELAY_LABEL:-}"
+if [[ -z "$DETECTED_LABEL" && -d "$HOME/Library/LaunchAgents" ]]; then
+  MATCHES=()
+  for plist in "$HOME/Library/LaunchAgents"/*t3-relay*.plist; do
+    [[ -e "$plist" ]] || continue
+    MATCHES+=("$(basename "$plist" .plist)")
+  done
+  if (( ${#MATCHES[@]} == 1 )); then
+    DETECTED_LABEL="${MATCHES[0]}"
+  fi
+fi
+LABEL="${DETECTED_LABEL:-com.t3workflow.t3-relay}"
 
 cat <<EOF
 Next steps:
   1. Route projects to it by editing "routes" in $ROUTES_FILE, e.g.
-       "routes": { "<projectId>": ["jake", "$NAME"] }   # dual delivery during cutover
+       "routes": { "<projectId>": ["<default-target>", "$NAME"] }   # dual delivery during cutover
   2. Restart the relay:
-       launchctl kickstart -k gui/\$(id -u)/com.natef.t3-relay
+       launchctl kickstart -k gui/\$(id -u)/$LABEL
 EOF

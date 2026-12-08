@@ -11,15 +11,16 @@ The README gives the short version. This guide covers the contract and the opera
 
 ## 1. What the feature does
 
-t3-relay runs on the Mac mini as the LaunchAgent `com.natef.t3-relay`. It subscribes to every
-T3 Code MCP event type (stream first, falling back to polling) and POSTs each event to one or
-more **targets**. A target is a named webhook. Usually each target is a GrokBot instance (for
-example `jake`) or another bot (for example `up`, the UP Manager).
+t3-relay runs on your Mac as a LaunchAgent (default label `com.t3workflow.t3-relay`, or a custom
+label passed to `scripts/install-launchagent.sh`). It subscribes to every T3 Code MCP event type
+(stream first, falling back to polling) and POSTs each event to one or more **targets**. A target
+is a named webhook. Usually each target is a GrokBot instance (for example `chief`, a default
+chief-of-staff bot) or a per-project manager bot (for example `app`).
 
 ```
-T3 MCP events ──► ingest ──► Router ──► target queue "jake" ──► POST jake webhook
+T3 MCP events ──► ingest ──► Router ──► target queue "chief" ──► POST chief webhook
                 (cursor)       │
-                               └──────► target queue "up"   ──► POST up webhook
+                               └──────► target queue "app"   ──► POST app webhook
 ```
 
 - **Router** (`src/routing.ts`) picks the targets for each event.
@@ -40,7 +41,7 @@ T3 MCP events ──► ingest ──► Router ──► target queue "jake" �
    persisted in `~/.local/state/t3-relay/state.json` (`threadProjects`, LRU, 5,000 entries).
 3. If `routes[projectId]` exists, the event goes to those targets. Otherwise it goes to `default`.
 
-A route that lists several targets (`["jake", "up"]`) delivers the event to each of them
+A route that lists several targets (`["chief", "app"]`) delivers the event to each of them
 independently. This is how a cutover runs.
 
 ## 3. Configuration
@@ -50,13 +51,13 @@ independently. This is how a cutover runs.
 ```json
 {
   "targets": [
-    { "name": "jake", "url": "https://<grokbot-host>/<webhook-path>", "keychainService": "t3-relay-jake" },
-    { "name": "up",   "url": "https://<up-host>/<webhook-path>",      "keychainService": "t3-relay-up" }
+    { "name": "chief", "url": "https://<grokbot-host>/<webhook-path>", "keychainService": "t3-relay-chief" },
+    { "name": "app",   "url": "https://<app-host>/<webhook-path>",     "keychainService": "t3-relay-app" }
   ],
   "routes": {
-    "<projectId>": ["jake", "up"]
+    "<projectId>": ["chief", "app"]
   },
-  "default": ["jake"]
+  "default": ["chief"]
 }
 ```
 
@@ -67,9 +68,9 @@ Validation, done at startup and by `add-target.sh`:
 - `routes` and `default` may only reference targets that are defined. `default` must not be empty.
 - A target containing a `secret`, `webhookSecret`, `token` or `password` key is rejected.
 
-Without `routes.json`, the relay runs in legacy mode: one target named `jake`, built from
-`GROKBOT_WEBHOOK_URL` / `GROKBOT_WEBHOOK_SECRET` in `.env`. When `routes.json` exists, those two
-`.env` values are ignored. `ROUTES_FILE` overrides the path.
+Without `routes.json`, the relay runs in legacy single-target mode from `GROKBOT_WEBHOOK_URL` /
+`GROKBOT_WEBHOOK_SECRET` in `.env`. When `routes.json` exists, those two `.env` values are
+ignored. `ROUTES_FILE` overrides the path.
 
 ### Secrets: macOS login Keychain
 
@@ -84,24 +85,24 @@ If any target's secret is missing, the relay refuses to start. The error names t
 the service, never the value. To check that a secret exists **without revealing it**:
 
 ```sh
-security find-generic-password -s t3-relay-jake >/dev/null && echo present
+security find-generic-password -s t3-relay-chief >/dev/null && echo present
 ```
 
 ### Adding or rotating a target
 
 ```sh
-cd ~/t3-relay
 ./scripts/add-target.sh <name> https://<webhook-url> <keychainService>
-# hidden prompt for the secret; stored with `security -i` (never in argv); upserts routes.json
+# hidden prompt for the secret; stored with `security -i` (never in argv); initializes or upserts routes.json
 ```
 
-Only Nathan should type secrets. An agent should run the script only when Nathan is at the
-prompt, or ask Nathan to run it. Run it again with the same name and service to rotate a secret
-or change a URL. Then edit `routes` as needed and restart:
+Only the machine owner should type or paste secrets. An agent should run the script only when the
+owner is at the prompt (with `LOOK-AWAY`), or ask the owner to run it. Run it again with the same
+name and service to rotate a secret or change a URL. Then edit `routes` as needed and restart:
 
 ```sh
-launchctl kickstart -k gui/$(id -u)/com.natef.t3-relay
+launchctl kickstart -k gui/$(id -u)/com.t3workflow.t3-relay
 ```
+*(Substitute your LaunchAgent label if you installed with a custom one.)*
 
 ## 4. What a GrokBot webhook receives (the receiver contract)
 
@@ -130,8 +131,8 @@ Headers:
 | `X-Relay-Event-Id` | `eventId` |
 | `X-Relay-Event-Type` | `type` |
 
-Each target is signed with **its own** secret. A secret configured for `up` will not verify a
-request sent to `jake`.
+Each target is signed with **its own** secret. A secret configured for `app` will not verify a
+request sent to `chief`.
 
 Event types currently discovered from T3: `thread.run_settled`, `thread.needs_input`,
 `thread.input_resolved`, `thread.guest_request`, `thread.guest_request_resolved` and
@@ -178,15 +179,14 @@ export function verifyRelayRequest(rawBody: string, headers: Headers, secret: st
 
 ## 5. Setting up a new GrokBot target, end to end
 
-1. **On the GrokBot side:** create the webhook endpoint and generate a long random secret
-   (≥ 32 bytes). Configure the endpoint to accept the Bearer token and/or verify
-   `X-Hub-Signature-256` with that secret (see §4). Keep the secret in GrokBot's own secret
-   store, never in chat or in git.
-2. **On the Mac mini:** run `./scripts/add-target.sh <name> <url> t3-relay-<name>`. Nathan
-   types the same secret at the hidden prompt.
+1. **On the GrokBot side:** create the webhook routine in GrokBot (GrokBot issues the routine's
+   webhook URL and key in the app's sidebar). Keep the key out of chat and git.
+2. **On the Mac:** run `./scripts/add-target.sh <name> <url> t3-relay-<name>`. The machine owner
+   pastes the GrokBot-issued key at the hidden prompt (`LOOK-AWAY`), then clears clipboard and
+   Terminal.
 3. **Find the projectId** to route. It is the T3 project's id, the same value that appears as
    `data.projectId` in delivered events. It can also be found with T3's project list tools.
-4. **Start with dual delivery:** `"routes": { "<projectId>": ["jake", "<name>"] }`, then
+4. **Start with dual delivery:** `"routes": { "<projectId>": ["chief", "<name>"] }`, then
    restart the relay.
 5. **Verify** in `~/Library/Logs/t3-relay.log`:
    - `"msg":"delivery targets configured"` lists both targets, with `"source":"routes.json"`;
@@ -195,7 +195,7 @@ export function verifyRelayRequest(rawBody: string, headers: Headers, secret: st
    - there are no `"lastStatus":401` or `"lastStatus":403` lines for the target;
    - `~/.local/state/t3-relay/targets/<name>.json` shows an empty `queue` once it has caught up.
 6. **Cut over:** change the route to `["<name>"]` and restart.
-   **Roll back:** put `jake` back in the route, or delete `routes.json` to return to legacy
+   **Roll back:** put `chief` back in the route, or delete `routes.json` to return to legacy
    `.env` mode.
 
 ## 6. Files and state
@@ -225,5 +225,6 @@ export function verifyRelayRequest(rawBody: string, headers: Headers, secret: st
 - Queues and retries: `src/delivery.ts`. Wire format and signing: `src/webhook.ts` (keep the
   body and headers unchanged; receivers depend on them).
 - Tests: `tests/routing.test.ts` (routing, fallback, fan-out, isolation, restart durability,
-  legacy mode) and `tests/relay.test.ts`. Run `bun test` and `bunx tsc --noEmit`.
+  legacy mode), `tests/relay.test.ts`, and `tests/scripts.test.ts`. Run `bun test` and
+  `bunx tsc --noEmit`.
 - After deploying code changes, restart the LaunchAgent and confirm a 2xx line for each target.

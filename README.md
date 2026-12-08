@@ -10,7 +10,7 @@ Small, always-on macOS service (Bun + TypeScript, zero runtime dependencies) tha
 - **Crash-safe cursor resume & gap detection**: Atomically persists per-event-type cursors and recent `eventId`s to `~/.local/state/t3-relay/state.json`. If T3 reports `truncated: true`, emits a synthetic `relay.gap` event so the bot knows to reconcile thread state.
 - **Reliable signed delivery**: Signs raw JSON body with HMAC-SHA256 (`X-Relay-Signature: sha256=<hex>` and `X-Hub-Signature-256: sha256=<hex>`), deduplicates by `eventId`, retries non-2xx/network errors with backoff up to ~10 minutes, and writes exhausted failures to `dead-letter.ndjson` (never drops silently).
 - **Per-project routing**: Optional `~/.config/t3-relay/routes.json` routes events by `projectId` to several webhook targets, each with a Keychain secret, its own durable retry queue and its own dead-letter file (see below).
-- **Always-on macOS LaunchAgent**: Runs via `com.natef.t3-relay` (`RunAtLoad`, `KeepAlive`) and logs to `~/Library/Logs/t3-relay.log` with built-in size rotation (10 MiB × 5 files).
+- **Always-on macOS LaunchAgent**: Generated dynamically for your `$HOME` and `bun` path via `./scripts/install-launchagent.sh [label]` (default `com.t3workflow.t3-relay`, `RunAtLoad`, `KeepAlive`) and logs to `~/Library/Logs/t3-relay.log` with built-in size rotation (10 MiB × 5 files).
 
 ## Requirements
 
@@ -37,7 +37,7 @@ t3 auth session issue \
   --token-only
 ```
 
-Put that token in `T3_MCP_TOKEN` in `.env`, along with `GROKBOT_WEBHOOK_URL` and `GROKBOT_WEBHOOK_SECRET`.
+Put that token in `T3_MCP_TOKEN` in `.env`. When `~/.config/t3-relay/routes.json` exists (recommended), `GROKBOT_WEBHOOK_URL` and `GROKBOT_WEBHOOK_SECRET` in `.env` are ignored.
 
 ## Usage
 
@@ -75,23 +75,22 @@ bun run e2e:resume
 
 > Agents and GrokBot operators: see [docs/routing.md](docs/routing.md) for the full guide. It covers the receiver contract, delivery semantics, GrokBot target setup and troubleshooting.
 
-By default (no routes file) the relay behaves exactly as before: every event goes to one target
-named `jake`, built from `GROKBOT_WEBHOOK_URL` / `GROKBOT_WEBHOOK_SECRET` in `.env`.
+By default (no routes file) the relay runs in legacy single-target mode, built from `GROKBOT_WEBHOOK_URL` / `GROKBOT_WEBHOOK_SECRET` in `.env`.
 
-To send different projects to different webhooks, create `~/.config/t3-relay/routes.json`
+To send different projects to different webhooks, configure `~/.config/t3-relay/routes.json`
 (`chmod 600`; override the path with `ROUTES_FILE`). It holds **no secrets**:
 
 ```json
 {
   "targets": [
-    { "name": "jake", "url": "https://…/webhook", "keychainService": "t3-relay-jake" },
-    { "name": "up",   "url": "https://…/webhook", "keychainService": "t3-relay-up" }
+    { "name": "chief", "url": "https://…/webhook", "keychainService": "t3-relay-chief" },
+    { "name": "app",   "url": "https://…/webhook", "keychainService": "t3-relay-app" }
   ],
   "routes": {
-    "<projectId-A>": ["up"],
-    "<projectId-B>": ["jake", "up"]
+    "<projectId-A>": ["app"],
+    "<projectId-B>": ["chief", "app"]
   },
-  "default": ["jake"]
+  "default": ["chief"]
 }
 ```
 
@@ -129,48 +128,52 @@ outage therefore fails fast. The dead-letter files are
 ### Adding a target
 
 ```sh
-./scripts/add-target.sh up https://example.com/webhook t3-relay-up
-# prompts for the secret (hidden input), stores it in the Keychain, upserts the target in routes.json
+./scripts/add-target.sh chief https://example.com/webhook t3-relay-chief
+# prompts for the secret (hidden input), stores it in the Keychain, initializes or upserts routes.json
 ```
 
-Then add `routes` entries and restart the relay with
-`launchctl kickstart -k gui/$(id -u)/com.natef.t3-relay`. To rotate a secret, run the script
-again with the same name and service. To store a secret by hand:
+On first run, `add-target.sh` creates `~/.config/t3-relay/routes.json` (`chmod 600`) with that
+target as `default`. For additional targets, edit `"routes"` and restart the relay with
+`launchctl kickstart -k gui/$(id -u)/com.t3workflow.t3-relay` (or your custom label). To rotate a
+secret, run the script again with the same name and service. To store a secret by hand:
 `security add-generic-password -U -a t3-relay -s <service> -w` (it prompts, so the secret stays
 out of shell history).
 
 ### Cutover checklist
 
 1. Add the new target with `add-target.sh`.
-2. Route the project to **both** targets (`"<projectId>": ["jake", "up"]`) and restart. Both
+2. Route the project to **both** targets (`"<projectId>": ["chief", "app"]`) and restart. Both
    receive every event for that project, and each is deduped and retried independently.
 3. Watch `~/Library/Logs/t3-relay.log`. Each `forwarded event` line has a `target` field. Also check
    `dead-letter.<name>.ndjson`.
-4. Once the new target looks right, change the route to `["up"]` and restart.
-5. To roll back, put `jake` back in the route, or delete `routes.json` to return to `.env` mode.
+4. Once the new target looks right, change the route to `["app"]` and restart.
+5. To roll back, put `chief` back in the route, or delete `routes.json` to return to `.env` mode.
 
-## LaunchAgent (`com.natef.t3-relay`)
+## LaunchAgent (`com.t3workflow.t3-relay`)
 
-Install & start:
+Install & start (pass a custom label as the first argument or `T3_RELAY_LABEL` if you already use
+a different label; the installer refuses to install a second relay alongside an existing one):
 
 ```sh
 ./scripts/install-launchagent.sh
+# or with an explicit label:
+./scripts/install-launchagent.sh com.t3workflow.t3-relay
 ```
 
-Manage manually:
+Manage manually (substitute your label if customized):
 
 ```sh
 # Status
-launchctl print gui/$(id -u)/com.natef.t3-relay
+launchctl print gui/$(id -u)/com.t3workflow.t3-relay
 
 # Start (if unloaded)
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.natef.t3-relay.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.t3workflow.t3-relay.plist
 
 # Restart
-launchctl kickstart -k gui/$(id -u)/com.natef.t3-relay
+launchctl kickstart -k gui/$(id -u)/com.t3workflow.t3-relay
 
 # Stop
-launchctl bootout gui/$(id -u)/com.natef.t3-relay
+launchctl bootout gui/$(id -u)/com.t3workflow.t3-relay
 
 # Logs
 tail -f ~/Library/Logs/t3-relay.log
