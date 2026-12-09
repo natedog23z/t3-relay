@@ -18,6 +18,15 @@ const ACTIVE_STEP_STATUSES: ReadonlySet<string> = new Set([
 ]);
 const RECENT_ENDED_WINDOW_MS = 2 * 60 * 60 * 1000;
 const MAX_RECENT_ENDED = 5;
+const ENV_CACHE_TTL_MS = 60_000;
+
+export type RuntimeLocationKind = "local" | "cloud" | "remote";
+
+export interface T3EnvironmentInfo {
+  readonly localId: string | null;
+  readonly localLabel: string;
+  readonly links: ReadonlyMap<string, string>;
+}
 
 export interface T3WorkflowStep {
   readonly name: string;
@@ -25,6 +34,7 @@ export interface T3WorkflowStep {
   readonly status: string;
   readonly detail?: string | null;
   readonly threadId?: string | null;
+  readonly environmentId?: string | null;
   readonly result?: unknown;
   readonly said?: string | null;
   readonly startedAt?: string | null;
@@ -54,6 +64,7 @@ export interface T3WorkflowRead {
 export interface T3WorkflowReader {
   listRuns(signal?: AbortSignal): Promise<ReadonlyArray<T3WorkflowRun>>;
   readRun(runId: string, signal?: AbortSignal): Promise<T3WorkflowRead | null>;
+  readEnvironments?(signal?: AbortSignal): Promise<T3EnvironmentInfo | null>;
 }
 
 function asRec(v: unknown): Record<string, unknown> {
@@ -68,6 +79,15 @@ function str(rec: Record<string, unknown>, key: string): string | null {
 function num(rec: Record<string, unknown>, key: string): number | null {
   const v = rec[key];
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function friendlyLocalMachine(platformMachine: string | null, label: string | null, fallback: string): string {
+  const m = (platformMachine ?? fallback).toLowerCase();
+  if (m === "mac-mini" || m.includes("mac mini")) return "Mac mini";
+  if (m === "mac-studio" || m.includes("mac studio")) return "Mac Studio";
+  if (m === "macbook-pro" || m.includes("macbook")) return "MacBook";
+  if (label && label.length <= 28) return label;
+  return platformMachine ?? fallback;
 }
 
 function parseWorkflowRun(raw: unknown): T3WorkflowRun | null {
@@ -104,6 +124,7 @@ function parseWorkflowStep(raw: unknown): T3WorkflowStep | null {
     status: str(rec, "status") ?? "unknown",
     detail: str(rec, "detail"),
     threadId: str(rec, "threadId"),
+    environmentId: str(rec, "environmentId"),
     result: rec.result ?? null,
     said: str(rec, "said"),
     startedAt: str(rec, "startedAt"),
@@ -111,11 +132,12 @@ function parseWorkflowStep(raw: unknown): T3WorkflowStep | null {
   };
 }
 
-/** Reads workflow runs and steps from the local T3 MCP server (`t3_workflow`). */
+/** Reads workflow runs, steps, and environment labels from the local T3 MCP server. */
 export class McpWorkflowReader implements T3WorkflowReader {
   constructor(
     private readonly client: Pick<McpEventsClient, "callTool">,
     private readonly timeoutMs = 2_500,
+    private readonly machineName = "local",
   ) {}
 
   async listRuns(signal?: AbortSignal): Promise<ReadonlyArray<T3WorkflowRun>> {
@@ -143,12 +165,37 @@ export class McpWorkflowReader implements T3WorkflowReader {
       : [];
     return { run, steps };
   }
+
+  async readEnvironments(signal?: AbortSignal): Promise<T3EnvironmentInfo | null> {
+    const [envRaw, linksRaw] = await Promise.all([
+      this.client.callTool("t3_environment_read", {}, { signal, timeoutMs: this.timeoutMs }).catch(() => null),
+      this.client.callTool("t3_environment_links", {}, { signal, timeoutMs: this.timeoutMs }).catch(() => null),
+    ]);
+    const envRec = asRec(envRaw);
+    const plat = asRec(envRec.platform);
+    const linksRec = asRec(linksRaw);
+    const links = new Map<string, string>();
+    if (Array.isArray(linksRec.links)) {
+      for (const item of linksRec.links) {
+        const r = asRec(item);
+        const id = str(r, "environmentId");
+        const label = str(r, "label");
+        if (id && label) links.set(id, label);
+      }
+    }
+    return {
+      localId: str(envRec, "environmentId") ?? str(linksRec, "environmentId"),
+      localLabel: friendlyLocalMachine(str(plat, "machine"), str(envRec, "label"), this.machineName),
+      links,
+    };
+  }
 }
 
 const GITHUB_PR_RE = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d+)/;
 const VERCEL_PREVIEW_RE = /https:\/\/[a-z0-9][a-z0-9-]*\.vercel\.app(?:\/[^\s)"'`<>]*)?/i;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 const REPO_TAG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const BOAT_SANDBOX_RE = /\b(bx_[a-z0-9]{4,24})\b/i;
 
 function firstLine(text: string | null | undefined, max = 240): string | undefined {
   if (!text) return undefined;
@@ -179,8 +226,62 @@ function stepResultSummary(result: unknown): string | undefined {
   return firstLine(str(rec, "summary") ?? str(rec, "message") ?? str(rec, "verdict"));
 }
 
+function extractSandboxId(step: T3WorkflowStep, threadText?: string): string | undefined {
+  const sRec = asRec(step.result);
+  if (Array.isArray(sRec.sandboxIds)) {
+    const first = sRec.sandboxIds.find((x): x is string => typeof x === "string" && x.trim().length > 0);
+    if (first) return first.trim();
+  }
+  const direct = str(sRec, "sandboxId");
+  if (direct) return direct;
+  for (const blob of [step.detail, step.said, threadText]) {
+    if (!blob) continue;
+    const m = BOAT_SANDBOX_RE.exec(blob);
+    if (m) return m[1];
+  }
+  return undefined;
+}
+
+interface StepRuntimeMeta {
+  readonly model?: string;
+  readonly provider?: string;
+  readonly where: string;
+  readonly whereKind: RuntimeLocationKind;
+  readonly sandboxId?: string;
+}
+
+function resolveStepWhere(
+  step: T3WorkflowStep,
+  envInfo: T3EnvironmentInfo | null,
+  fallbackLocal: string,
+  threadText?: string,
+): { where: string; whereKind: RuntimeLocationKind; sandboxId?: string } {
+  const sandboxId = extractSandboxId(step, threadText);
+  if (step.environmentId && step.environmentId !== envInfo?.localId) {
+    const remoteLabel = envInfo?.links.get(step.environmentId);
+    if (!remoteLabel || /^(?:box-|boat)/i.test(remoteLabel)) {
+      return { where: "boat.dev", whereKind: "cloud", ...(sandboxId ? { sandboxId } : remoteLabel ? { sandboxId: remoteLabel } : {}) };
+    }
+    return { where: remoteLabel, whereKind: "remote" };
+  }
+  if (sandboxId) {
+    return { where: "boat.dev", whereKind: "cloud", sandboxId };
+  }
+  const sRec = asRec(step.result);
+  if (Array.isArray(sRec.checksRun) && sRec.checksRun.some((c) => typeof c === "string" && /boat\s*vm/i.test(c))) {
+    return { where: "boat.dev", whereKind: "cloud" };
+  }
+  if (threadText && /\bboat(?:\.dev|\s+vm|\s+sandbox)\b/i.test(threadText)) {
+    return { where: "boat.dev", whereKind: "cloud" };
+  }
+  return { where: envInfo?.localLabel ?? fallbackLocal, whereKind: "local" };
+}
+
 function extractWorkflowFields(
   read: T3WorkflowRead,
+  stepMetas: ReadonlyMap<string, StepRuntimeMeta>,
+  envInfo: T3EnvironmentInfo | null,
+  fallbackLocal: string,
   matchedThreadId?: string | null,
 ): Record<string, unknown> {
   const { run, steps } = read;
@@ -201,21 +302,29 @@ function extractWorkflowFields(
   const resultOutcome = str(resRec, "outcome");
   if (resultOutcome) out.outcome = resultOutcome;
 
-  // Compact steps snapshot (names + statuses + timestamps only).
+  // Compact steps snapshot including model + where (local Mac mini / boat.dev cloud VM / remote).
   if (steps.length > 0) {
-    out.steps = steps.map((s) => ({
-      name: s.name,
-      status: s.status,
-      ...(s.kind ? { kind: s.kind } : {}),
-      ...(s.startedAt ? { startedAt: s.startedAt } : {}),
-      ...(s.endedAt ? { endedAt: s.endedAt } : {}),
-    }));
+    out.steps = steps.map((s) => {
+      const meta: StepRuntimeMeta = stepMetas.get(s.name) ?? resolveStepWhere(s, envInfo, fallbackLocal);
+      return {
+        name: s.name,
+        status: s.status,
+        ...(s.kind ? { kind: s.kind } : {}),
+        ...(meta.model ? { model: meta.model } : {}),
+        ...(meta.provider ? { provider: meta.provider } : {}),
+        ...(s.kind === "agent" || meta.whereKind !== "local" ? { where: meta.where, whereKind: meta.whereKind } : {}),
+        ...(meta.sandboxId ? { sandboxId: meta.sandboxId } : {}),
+        ...(s.startedAt ? { startedAt: s.startedAt } : {}),
+        ...(s.endedAt ? { endedAt: s.endedAt } : {}),
+      };
+    });
   }
 
-  // Pick the step this event corresponds to: exact threadId match, else active step, else detail/latest.
+  // Pick the step this event corresponds to: exact threadId match, else active step, else latest agent/stage step.
   const matchedStep = matchedThreadId ? steps.find((s) => s.threadId === matchedThreadId) : undefined;
   const activeStep = [...steps].reverse().find((s) => ACTIVE_STEP_STATUSES.has(s.status.toLowerCase()));
   const latestStep = steps.length > 0 ? steps[steps.length - 1] : undefined;
+  const latestAgentStep = [...steps].reverse().find((s) => s.kind === "agent" || stepMetas.get(s.name)?.model);
   const focusStep = matchedStep ?? activeStep ?? latestStep;
 
   if (focusStep) {
@@ -223,9 +332,26 @@ function extractWorkflowFields(
     const summary = firstLine(focusStep.said) ?? firstLine(focusStep.detail) ?? stepResultSummary(focusStep.result);
     if (summary) out.summary = summary;
   } else if (run.detail) {
-    // e.g. "agent plan-v1"
     const m = /^agent\s+([A-Za-z0-9_.-]+)$/i.exec(run.detail);
     if (m) out.step = m[1];
+  }
+
+  // Current/latest model & runtime location for card-level visibility.
+  const metaStep = (focusStep && stepMetas.get(focusStep.name)?.model ? focusStep : undefined) ?? latestAgentStep ?? focusStep;
+  const focusMeta = metaStep ? stepMetas.get(metaStep.name) : undefined;
+  if (focusMeta?.model) out.model = focusMeta.model;
+  if (focusMeta?.provider) out.provider = focusMeta.provider;
+
+  // Prefer active step's runtime; if a cloud VM was used in the active/focus step, surface boat.dev.
+  const whereStep = activeStep ?? matchedStep ?? latestAgentStep ?? focusStep;
+  const whereMeta = whereStep ? stepMetas.get(whereStep.name) ?? resolveStepWhere(whereStep, envInfo, fallbackLocal) : null;
+  if (whereMeta) {
+    out.where = whereMeta.where;
+    out.whereKind = whereMeta.whereKind;
+    if (whereMeta.sandboxId) out.sandboxId = whereMeta.sandboxId;
+  } else {
+    out.where = envInfo?.localLabel ?? fallbackLocal;
+    out.whereKind = "local";
   }
 
   if (run.status === "paused" && run.detail) {
@@ -239,7 +365,6 @@ function extractWorkflowFields(
   let headSha = str(resRec, "headSha");
   let mergeSha = str(resRec, "mergeSha");
 
-  // Scan steps newest-first to pick up PR/preview/SHA during in-flight runs (before run.result exists).
   for (let i = steps.length - 1; i >= 0; i--) {
     const s = steps[i]!;
     const sRec = asRec(s.result);
@@ -286,10 +411,18 @@ export interface EventEnricherOptions {
   readonly now?: () => number;
 }
 
+interface CachedThreadMeta {
+  readonly model?: string;
+  readonly provider?: string;
+  readonly sandboxId?: string;
+  readonly mentionsBoat?: boolean;
+  readonly settled: boolean;
+}
+
 /**
  * Enriches events for observability targets (`enrich: true` in routes.json, such as t3-board)
- * with live workflow/thread metadata from local T3 MCP, and polls active workflows for step
- * transitions so dashboards stay in sync even while long steps are running.
+ * with live workflow/thread metadata (models, local vs cloud VM location, steps) from local
+ * T3 MCP, and polls active workflows for step transitions.
  * Never used for claude-routine targets (which remain strictly IDs-only).
  */
 export class EventEnricher {
@@ -300,6 +433,9 @@ export class EventEnricher {
   private readonly now: () => number;
   /** runId -> last emitted state signature. */
   private readonly lastSyncedSig = new Map<string, string>();
+  /** threadId -> cached model & boat-sandbox hint (completed threads are cached permanently). */
+  private readonly threadMetaCache = new Map<string, CachedThreadMeta>();
+  private envCache: { fetchedAt: number; info: T3EnvironmentInfo | null } | null = null;
 
   constructor(options: EventEnricherOptions) {
     this.workflowReader = options.workflowReader;
@@ -307,6 +443,85 @@ export class EventEnricher {
     this.logger = options.logger;
     this.machineName = options.machineName;
     this.now = options.now ?? Date.now;
+  }
+
+  private fallbackLocalLabel(): string {
+    return friendlyLocalMachine(this.machineName, null, this.machineName);
+  }
+
+  private async getEnvironments(signal?: AbortSignal): Promise<T3EnvironmentInfo | null> {
+    if (!this.workflowReader?.readEnvironments) return null;
+    const nowMs = this.now();
+    if (this.envCache && nowMs - this.envCache.fetchedAt < ENV_CACHE_TTL_MS) {
+      return this.envCache.info;
+    }
+    try {
+      const info = await this.workflowReader.readEnvironments(signal);
+      this.envCache = { fetchedAt: nowMs, info };
+      return info;
+    } catch {
+      return this.envCache?.info ?? null;
+    }
+  }
+
+  private async resolveStepMetas(
+    steps: ReadonlyArray<T3WorkflowStep>,
+    envInfo: T3EnvironmentInfo | null,
+    signal?: AbortSignal,
+  ): Promise<Map<string, StepRuntimeMeta>> {
+    const out = new Map<string, StepRuntimeMeta>();
+    const fallbackLocal = this.fallbackLocalLabel();
+
+    await Promise.all(
+      steps.map(async (step) => {
+        let model: string | undefined;
+        let provider: string | undefined;
+        let threadHint: string | undefined;
+
+        if (step.threadId && this.threadReader) {
+          const isRunning = ACTIVE_STEP_STATUSES.has(step.status.toLowerCase());
+          const cached = this.threadMetaCache.get(step.threadId);
+          if (cached && (!isRunning || cached.settled)) {
+            model = cached.model;
+            provider = cached.provider;
+            threadHint = cached.sandboxId ?? (cached.mentionsBoat ? "boat.dev" : undefined);
+          } else {
+            try {
+              const th = await this.threadReader.readThread(step.threadId, signal);
+              model = th.thread.model ?? undefined;
+              provider = th.thread.providerInstanceId ?? undefined;
+              const recentText = th.agentMessages.slice(0, 4).join("\n");
+              const sb = BOAT_SANDBOX_RE.exec(recentText)?.[1];
+              const mentionsBoat = /\bboat(?:\.dev|\s+vm|\s+sandbox)\b/i.test(recentText);
+              threadHint = sb ?? (mentionsBoat ? "boat.dev" : undefined);
+              this.threadMetaCache.set(step.threadId, {
+                model,
+                provider,
+                sandboxId: sb,
+                mentionsBoat,
+                settled: !isRunning,
+              });
+              // Cap cache size to avoid unbounded growth across weeks of uptime.
+              if (this.threadMetaCache.size > 500) {
+                const firstKey = this.threadMetaCache.keys().next().value;
+                if (firstKey) this.threadMetaCache.delete(firstKey);
+              }
+            } catch {
+              // Fail open: keep step without model if thread read fails.
+            }
+          }
+        }
+
+        const loc = resolveStepWhere(step, envInfo, fallbackLocal, threadHint);
+        out.set(step.name, {
+          ...(model ? { model } : {}),
+          ...(provider ? { provider } : {}),
+          ...loc,
+        });
+      }),
+    );
+
+    return out;
   }
 
   async enrich(event: OutboundRelayEvent, signal?: AbortSignal): Promise<OutboundRelayEvent> {
@@ -317,10 +532,13 @@ export class EventEnricher {
 
     if (workflowRunId && this.workflowReader) {
       try {
-        const read = await this.workflowReader.readRun(workflowRunId, signal);
+        const [read, envInfo] = await Promise.all([
+          this.workflowReader.readRun(workflowRunId, signal),
+          this.getEnvironments(signal),
+        ]);
         if (read) {
-          const extra = extractWorkflowFields(read, threadId);
-          // Preserve explicit event fields where present, but let enriched outcome "merged" win over generic "completed".
+          const stepMetas = await this.resolveStepMetas(read.steps, envInfo, signal);
+          const extra = extractWorkflowFields(read, stepMetas, envInfo, this.fallbackLocalLabel(), threadId);
           const merged: Record<string, unknown> = { ...data, ...extra };
           if (event.type === "thread.run_settled" && str(data, "outcome")) {
             merged.outcome = str(data, "outcome");
@@ -340,16 +558,22 @@ export class EventEnricher {
 
     if (threadId && !workflowRunId && this.threadReader) {
       try {
-        const read = await this.threadReader.readThread(threadId, signal);
+        const [read, envInfo] = await Promise.all([
+          this.threadReader.readThread(threadId, signal),
+          this.getEnvironments(signal),
+        ]);
         const status = parseLatestStatus(read.agentMessages);
-        const extra: Record<string, unknown> = {};
+        const extra: Record<string, unknown> = {
+          where: envInfo?.localLabel ?? this.fallbackLocalLabel(),
+          whereKind: "local",
+        };
         if (read.thread.title) extra.title = read.thread.title;
+        if (read.thread.model) extra.model = read.thread.model;
+        if (read.thread.providerInstanceId) extra.provider = read.thread.providerInstanceId;
         if (status?.phase) extra.phase = status.phase;
         if (status?.prNumber !== undefined) extra.prNumber = status.prNumber;
         if (status?.headSha) extra.headSha = status.headSha;
-        if (Object.keys(extra).length > 0) {
-          return { ...event, data: { ...data, ...extra } };
-        }
+        return { ...event, data: { ...data, ...extra } };
       } catch (err) {
         this.logger.warn("enricher could not read thread; forwarding raw event", {
           eventId: event.eventId,
@@ -363,16 +587,20 @@ export class EventEnricher {
   }
 
   private stateSignature(read: T3WorkflowRead, fields: Record<string, unknown>): string {
+    const steps = Array.isArray(fields.steps) ? (fields.steps as Array<Record<string, unknown>>) : [];
     return JSON.stringify({
       status: read.run.status,
       title: read.run.title,
       detail: read.run.detail ?? null,
       outcome: fields.outcome ?? null,
+      model: fields.model ?? null,
+      where: fields.where ?? null,
+      sandboxId: fields.sandboxId ?? null,
       prUrl: fields.prUrl ?? null,
       previewUrl: fields.previewUrl ?? null,
       headSha: fields.headSha ?? null,
       mergeSha: fields.mergeSha ?? null,
-      steps: read.steps.map((s) => `${s.name}:${s.status}`),
+      steps: steps.map((s) => `${s.name}:${s.status}:${s.model ?? ""}:${s.where ?? ""}`),
     });
   }
 
@@ -399,6 +627,7 @@ export class EventEnricher {
       return [];
     }
 
+    const envInfo = await this.getEnvironments(signal);
     const nowMs = this.now();
     const candidates: T3WorkflowRun[] = [];
     let recentEndedCount = 0;
@@ -434,7 +663,8 @@ export class EventEnricher {
         continue;
       }
       if (!read) continue;
-      const fields = extractWorkflowFields(read);
+      const stepMetas = await this.resolveStepMetas(read.steps, envInfo, signal);
+      const fields = extractWorkflowFields(read, stepMetas, envInfo, this.fallbackLocalLabel());
       const sig = this.stateSignature(read, fields);
       if (this.lastSyncedSig.get(candidate.runId) === sig) continue;
       this.lastSyncedSig.set(candidate.runId, sig);

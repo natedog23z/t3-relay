@@ -192,7 +192,9 @@ export class T3Relay {
       now: this.now,
     });
     this.enricher = new EventEnricher({
-      workflowReader: deps.workflowReader ?? new McpWorkflowReader(deps.client, Math.min(deps.config.threadReadTimeoutMs, 2_500)),
+      workflowReader:
+        deps.workflowReader ??
+        new McpWorkflowReader(deps.client, Math.min(deps.config.threadReadTimeoutMs, 2_500), deps.config.machineName),
       threadReader,
       logger: deps.logger,
       machineName: deps.config.machineName,

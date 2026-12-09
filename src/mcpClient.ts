@@ -579,6 +579,8 @@ export interface T3ThreadSummary {
   readonly updatedAt: string | null;
   /** Subagent / background tasks the thread is still waiting on. */
   readonly pendingBackgroundTasks: number;
+  readonly providerInstanceId?: string | null;
+  readonly model?: string | null;
 }
 
 export interface T3ThreadRead {
@@ -603,6 +605,8 @@ export function parseThreadSummary(raw: unknown): T3ThreadSummary | null {
   const rec = raw as Record<string, unknown>;
   const threadId = str(rec, "threadId");
   if (!threadId) return null;
+  const providerInstanceId = str(rec, "providerInstanceId");
+  const model = str(rec, "model");
   return {
     threadId,
     projectId: str(rec, "projectId"),
@@ -613,6 +617,8 @@ export function parseThreadSummary(raw: unknown): T3ThreadSummary | null {
     archived: rec.archived === true,
     updatedAt: str(rec, "updatedAt"),
     pendingBackgroundTasks: Array.isArray(rec.pendingBackgroundTasks) ? rec.pendingBackgroundTasks.length : 0,
+    ...(providerInstanceId ? { providerInstanceId } : {}),
+    ...(model ? { model } : {}),
   };
 }
 

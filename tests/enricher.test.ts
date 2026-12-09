@@ -136,6 +136,108 @@ describe("EventEnricher", () => {
     });
   });
 
+  it("attaches per-step model and local vs boat.dev cloud VM runtime location", async () => {
+    const workflowReader: T3WorkflowReader = {
+      async listRuns() {
+        return [activeRun];
+      },
+      async readRun() {
+        return {
+          run: activeRun,
+          steps: [
+            { name: "plan-v1", kind: "agent", status: "completed", threadId: "workflow:t-plan" },
+            {
+              name: "build",
+              kind: "agent",
+              status: "completed",
+              threadId: "workflow:t-build",
+              result: { sandboxIds: ["bx_up9ak636"] },
+            },
+            {
+              name: "qa-r2",
+              kind: "agent",
+              status: "running",
+              threadId: "workflow:t-qa2",
+              environmentId: "env-remote-box",
+            },
+          ],
+        };
+      },
+      async readEnvironments() {
+        return {
+          localId: "env-local",
+          localLabel: "Mac mini",
+          links: new Map([["env-remote-box", "box-node-abc123"]]),
+        };
+      },
+    };
+    const models: Record<string, { model: string; provider: string }> = {
+      "workflow:t-plan": { model: "gemini-4-neon", provider: "antigravity" },
+      "workflow:t-build": { model: "claude-opus-5-5", provider: "claudeAgent" },
+      "workflow:t-qa2": { model: "gpt-6.2-sol", provider: "codex" },
+    };
+    const threadReader = {
+      async readThread(threadId: string) {
+        const m = models[threadId];
+        return {
+          thread: {
+            threadId,
+            projectId: "proj-crab",
+            title: threadId,
+            status: "completed",
+            parentThreadId: null,
+            settled: false,
+            archived: false,
+            updatedAt: null,
+            pendingBackgroundTasks: 0,
+            model: m?.model ?? null,
+            providerInstanceId: m?.provider ?? null,
+          },
+          agentMessages: [],
+        };
+      },
+      async listProjectThreads() {
+        return [];
+      },
+    };
+
+    const enricher = new EventEnricher({
+      workflowReader,
+      threadReader,
+      logger: quietLogger(),
+      machineName: "mac-mini",
+    });
+
+    const events = await enricher.pollWorkflowChanges(() => "proj-crab");
+    expect(events).toHaveLength(1);
+    const data = events[0]!.data as {
+      model?: string;
+      where?: string;
+      whereKind?: string;
+      steps?: Array<{ name: string; model?: string; where?: string; whereKind?: string; sandboxId?: string }>;
+    };
+    expect(data.model).toBe("gpt-6.2-sol");
+    expect(data.where).toBe("boat.dev");
+    expect(data.whereKind).toBe("cloud");
+    expect(data.steps).toEqual([
+      expect.objectContaining({ name: "plan-v1", model: "gemini-4-neon", where: "Mac mini", whereKind: "local" }),
+      expect.objectContaining({
+        name: "build",
+        model: "claude-opus-5-5",
+        where: "boat.dev",
+        whereKind: "cloud",
+        sandboxId: "bx_up9ak636",
+      }),
+      expect.objectContaining({
+        name: "qa-r2",
+        model: "gpt-6.2-sol",
+        where: "boat.dev",
+        whereKind: "cloud",
+        sandboxId: "box-node-abc123",
+      }),
+    ]);
+  });
+
   it("rejects enrich: true on claude-routine targets and accepts it on webhook targets", () => {
     const ok = parseRoutesFile({
       targets: [{ name: "board", url: "https://t3-board.vercel.app/api/t3-relay", keychainService: "k", enrich: true }],
