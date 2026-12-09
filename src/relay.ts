@@ -138,6 +138,8 @@ export class T3Relay {
   private started = false;
   /** Targets with filter "actionable" (phase-filtered; stall checks instead of blind ticks). */
   private readonly actionableTargets: ReadonlySet<string>;
+  /** Targets with filter "workflow" (only workflow transitions + PR wakes; no thread settles or ticks). */
+  private readonly workflowTargets: ReadonlySet<string>;
   readonly phaseFilter: PhaseFilter;
   private stallCheckPromise: Promise<unknown> | null = null;
 
@@ -160,6 +162,9 @@ export class T3Relay {
     this.router = new Router(routing, deps.state);
     this.actionableTargets = new Set(
       routing.targets.filter((t) => targetSettings(t).filter === "actionable").map((t) => t.name),
+    );
+    this.workflowTargets = new Set(
+      routing.targets.filter((t) => targetSettings(t).filter === "workflow").map((t) => t.name),
     );
     this.now = deps.now ?? Date.now;
     this.phaseFilter = new PhaseFilter({
@@ -198,9 +203,13 @@ export class T3Relay {
     if (direct) return direct;
     const threadId = stringField(data, "threadId");
     const parentThreadId = stringField(data, "parentThreadId");
+    const workflowRunId = stringField(data, "workflowRunId");
+    const parentWorkflowRunId = stringField(data, "parentWorkflowRunId");
     return (
       (threadId ? this.state.getThreadProject(threadId) : null) ??
-      (parentThreadId ? this.state.getThreadProject(parentThreadId) : null)
+      (parentThreadId ? this.state.getThreadProject(parentThreadId) : null) ??
+      (workflowRunId ? this.state.getThreadProject(`wf:${workflowRunId}`) : null) ??
+      (parentWorkflowRunId ? this.state.getThreadProject(`wf:${parentWorkflowRunId}`) : null)
     );
   }
 
@@ -602,8 +611,11 @@ export class T3Relay {
 
     try {
       const decision = this.router.route(outbound);
-      const plain = decision.targets.filter((t) => !this.actionableTargets.has(t));
+      const plain = decision.targets.filter(
+        (t) => !this.actionableTargets.has(t) && !this.workflowTargets.has(t),
+      );
       const actionable = decision.targets.filter((t) => this.actionableTargets.has(t));
+      const workflowOnly = decision.targets.filter((t) => this.workflowTargets.has(t));
       const dispatchOptions = { groupKey: decision.projectId };
       const accepted = this.dispatcher.dispatch(outbound, plain, dispatchOptions);
 
@@ -613,7 +625,7 @@ export class T3Relay {
         if (!outbound.type.startsWith("relay.")) {
           for (const t of actionable) this.state.recordTargetActivity(t, decision.projectId, this.now());
         }
-        const verdict = await this.phaseFilter.evaluate(outbound, signal);
+        const verdict = await this.phaseFilter.evaluate(outbound, signal, "actionable");
         if (verdict.forward) {
           accepted.push(...this.dispatcher.dispatch(verdict.event, actionable, dispatchOptions));
         } else {
@@ -622,6 +634,21 @@ export class T3Relay {
             type: outbound.type,
             projectId: decision.projectId,
             targets: actionable,
+            reason: verdict.reason,
+          });
+        }
+      }
+
+      if (workflowOnly.length > 0) {
+        const verdict = await this.phaseFilter.evaluate(outbound, signal, "workflow");
+        if (verdict.forward) {
+          accepted.push(...this.dispatcher.dispatch(verdict.event, workflowOnly, dispatchOptions));
+        } else {
+          this.logger.info("event filtered for workflow targets", {
+            eventId: outbound.eventId,
+            type: outbound.type,
+            projectId: decision.projectId,
+            targets: workflowOnly,
             reason: verdict.reason,
           });
         }
@@ -664,6 +691,11 @@ export class T3Relay {
     for (const target of this.dispatcher.targetNames) {
       const activity = this.state.getTargetActivity(target);
       if (!activity || activity.lastDeliveredAt < cutoff) continue;
+
+      if (this.workflowTargets.has(target)) {
+        // Workflow-only targets receive workflow.run_paused / workflow.run_ended directly: no blind ticks.
+        continue;
+      }
 
       if (this.actionableTargets.has(target)) {
         // No blind heartbeat for actionable targets: a local stall check runs instead.

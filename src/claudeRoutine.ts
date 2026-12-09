@@ -21,6 +21,8 @@ export const SAFE_DATA_KEYS = [
   "projectId",
   "threadId",
   "parentThreadId",
+  "workflowRunId",
+  "workflow",
   "outcome",
   "prNumber",
   "prUrl",

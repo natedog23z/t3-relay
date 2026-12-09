@@ -263,3 +263,86 @@ describe("McpThreadReader over MCP tools/call", () => {
     }
   });
 });
+
+describe("workflow step filtering and workflowRunId routing", () => {
+  it("drops workflow-owned thread.run_settled in actionable mode without calling reader", async () => {
+    let reads = 0;
+    const reader: T3ThreadReader = {
+      async readThread() {
+        reads += 1;
+        throw new Error("should not read");
+      },
+      async listProjectThreads() {
+        return [];
+      },
+    };
+    const filter = new PhaseFilter({ reader, logger: captureLogger().logger, stallThresholdMs: 600_000, machineName: "m" });
+    const res = await filter.evaluate(
+      evt("thread.run_settled", { threadId: "t-wf-1", outcome: "completed", workflowRunId: "wf-run-1" }),
+    );
+    expect(res.forward).toBe(false);
+    expect(res.reason).toContain("workflow step");
+    expect(reads).toBe(0);
+  });
+
+  it("in workflow mode forwards workflow transitions + pr.watch_wake, drops thread settles and completed save-queue", async () => {
+    const filter = new PhaseFilter({ logger: captureLogger().logger, stallThresholdMs: 600_000, machineName: "m" });
+
+    expect((await filter.evaluate(evt("workflow.run_ended", { workflowRunId: "w1", workflow: "run-epic", outcome: "completed" }), undefined, "workflow")).forward).toBe(true);
+    expect((await filter.evaluate(evt("workflow.run_paused", { workflowRunId: "w1", workflow: "run-epic" }), undefined, "workflow")).forward).toBe(true);
+    expect((await filter.evaluate(evt("workflow.needs_input", { workflowRunId: "w1", workflow: "run-epic" }), undefined, "workflow")).forward).toBe(true);
+    expect((await filter.evaluate(evt("pr.watch_wake", { prNumber: 18 }), undefined, "workflow")).forward).toBe(true);
+    expect((await filter.evaluate(evt("relay.gap", { reason: "truncated" }), undefined, "workflow")).forward).toBe(true);
+
+    // Routine save-queue completion is quiet; stopped/cancelled save-queue still alerts.
+    expect((await filter.evaluate(evt("workflow.run_ended", { workflowRunId: "sq1", workflow: "save-queue", outcome: "completed" }), undefined, "workflow")).forward).toBe(false);
+    expect((await filter.evaluate(evt("workflow.run_ended", { workflowRunId: "sq2", workflow: "save-queue", outcome: "stopped" }), undefined, "workflow")).forward).toBe(true);
+
+    // Standalone thread settles and needs_input are dropped in workflow mode.
+    expect((await filter.evaluate(evt("thread.run_settled", { threadId: "t1", outcome: "completed" }), undefined, "workflow")).forward).toBe(false);
+    expect((await filter.evaluate(evt("thread.needs_input", { threadId: "t1" }), undefined, "workflow")).forward).toBe(false);
+  });
+
+  it("Router routes workflow.run_paused / workflow.run_ended via learned workflowRunId -> projectId", async () => {
+    const { Router, parseRoutesFile } = await import("../src/routing.ts");
+    const { sanitizeEventForRoutine } = await import("../src/claudeRoutine.ts");
+    const cache = new Map<string, string>();
+    const state = {
+      getThreadProject: (k: string) => cache.get(k) ?? null,
+      rememberThreadProject: (k: string, p: string) => {
+        cache.set(k, p);
+      },
+    };
+    const parsed = parseRoutesFile({
+      targets: [
+        { name: "jake", url: "https://example.com/jake", keychainService: "k1" },
+        { name: "crab", url: "https://example.com/crab", keychainService: "k2", adapter: "claude-routine", filter: "workflow" },
+      ],
+      routes: { "proj-crab": ["crab"] },
+      default: ["jake"],
+    });
+    const router = new Router(
+      {
+        source: "routes.json",
+        targets: parsed.targets.map((t) => ({ ...t, secret: "s", deadLetterFile: "/tmp/dl" })),
+        routes: new Map(Object.entries(parsed.routes)),
+        defaultTargets: parsed.default,
+      },
+      state,
+    );
+
+    // Step 1: internal agent step carries both projectId and workflowRunId.
+    const d1 = router.route(evt("thread.run_settled", { projectId: "proj-crab", threadId: "t-plan", workflowRunId: "run-99" }));
+    expect(d1.targets).toEqual(["crab"]);
+
+    // Step 2: workflow.run_paused carries workflowRunId with projectId=null -> resolves to proj-crab!
+    const pausedEvt = evt("workflow.run_paused", { projectId: null, threadId: null, workflowRunId: "run-99", workflow: "run-epic" });
+    const d2 = router.route(pausedEvt);
+    expect(d2.projectId).toBe("proj-crab");
+    expect(d2.targets).toEqual(["crab"]);
+
+    // Sanitizer keeps workflowRunId and workflow in the IDs-only routine payload.
+    const sanitized = sanitizeEventForRoutine(pausedEvt);
+    expect(sanitized.data).toMatchObject({ workflowRunId: "run-99", workflow: "run-epic" });
+  });
+});

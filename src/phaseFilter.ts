@@ -11,10 +11,25 @@ export const ALWAYS_FORWARD_TYPES: ReadonlySet<string> = new Set([
   "relay.gap",
   "relay.stall",
   "relay.batch",
+  "workflow.needs_input",
   "workflow.run_paused",
   "workflow.run_ended",
   "pr.watch_wake",
 ]);
+
+/** Event types a workflow-only target receives (silences standalone thread noise). */
+export const WORKFLOW_FORWARD_TYPES: ReadonlySet<string> = new Set([
+  "relay.gap",
+  "relay.stall",
+  "relay.batch",
+  "workflow.needs_input",
+  "workflow.run_paused",
+  "workflow.run_ended",
+  "pr.watch_wake",
+]);
+
+/** Utility workflows whose routine completed runs should not wake a cloud manager. */
+const QUIET_COMPLETED_WORKFLOWS: ReadonlySet<string> = new Set(["save-queue"]);
 
 /** Intermediate STATUS phases: a completed run that ends in one of these is not a wake. */
 export const DROP_PHASES: ReadonlySet<string> = new Set([
@@ -112,12 +127,44 @@ export class PhaseFilter {
     this.now = options.now ?? Date.now;
   }
 
-  async evaluate(event: OutboundRelayEvent, signal?: AbortSignal): Promise<FilterDecision> {
+  async evaluate(
+    event: OutboundRelayEvent,
+    signal?: AbortSignal,
+    mode: "actionable" | "workflow" = "actionable",
+  ): Promise<FilterDecision> {
+    if (event.type === "workflow.run_ended") {
+      const wf = strField(event.data, "workflow");
+      const outcome = strField(event.data, "outcome");
+      if (wf && QUIET_COMPLETED_WORKFLOWS.has(wf) && outcome === "completed") {
+        return { forward: false, event, reason: `quiet completed workflow ${wf}` };
+      }
+      return { forward: true, event, reason: "workflow.run_ended" };
+    }
+
+    if (mode === "workflow") {
+      if (WORKFLOW_FORWARD_TYPES.has(event.type)) {
+        return { forward: true, event, reason: "workflow-forward" };
+      }
+      return { forward: false, event, reason: `not workflow-actionable: ${event.type}` };
+    }
+
     if (ALWAYS_FORWARD_TYPES.has(event.type)) {
       return { forward: true, event, reason: "always-forward" };
     }
     if (event.type !== "thread.run_settled") {
       return { forward: false, event, reason: `not actionable: ${event.type}` };
+    }
+
+    // Internal agent steps owned by a durable T3 workflow manage their own retries/loops and
+    // signal the manager via workflow.run_paused / workflow.run_ended when attention is needed.
+    const workflowRunId = strField(event.data, "workflowRunId");
+    if (workflowRunId) {
+      this.logger.info("phase filter dropped internal workflow step settle", {
+        eventId: event.eventId,
+        workflowRunId,
+        threadId: strField(event.data, "threadId"),
+      });
+      return { forward: false, event, reason: `workflow step (${workflowRunId})` };
     }
 
     const outcome = strField(event.data, "outcome");

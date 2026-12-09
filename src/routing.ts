@@ -11,10 +11,10 @@ export const LEGACY_TARGET_NAME = "jake";
 const TARGET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 export type TargetAdapter = "webhook" | "claude-routine";
-export type TargetFilter = "none" | "actionable";
+export type TargetFilter = "none" | "actionable" | "workflow";
 
 export const TARGET_ADAPTERS: ReadonlyArray<TargetAdapter> = ["webhook", "claude-routine"];
-export const TARGET_FILTERS: ReadonlyArray<TargetFilter> = ["none", "actionable"];
+export const TARGET_FILTERS: ReadonlyArray<TargetFilter> = ["none", "actionable", "workflow"];
 export const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 export const DEFAULT_ANTHROPIC_BETA = "experimental-cc-routine-2026-04-01";
 /** Default group/coalesce window for claude-routine targets (ms). */
@@ -326,18 +326,27 @@ export class Router {
   resolveProjectId(data: unknown): { projectId: string | null; fromCache: boolean } {
     const threadId = stringField(data, "threadId");
     const parentThreadId = stringField(data, "parentThreadId");
+    const workflowRunId = stringField(data, "workflowRunId");
+    const parentWorkflowRunId = stringField(data, "parentWorkflowRunId");
     const direct = stringField(data, "projectId");
 
     if (direct) {
       if (threadId) this.state.rememberThreadProject(threadId, direct);
       if (parentThreadId) this.state.rememberThreadProject(parentThreadId, direct);
+      if (workflowRunId) this.state.rememberThreadProject(`wf:${workflowRunId}`, direct);
+      if (parentWorkflowRunId) this.state.rememberThreadProject(`wf:${parentWorkflowRunId}`, direct);
       return { projectId: direct, fromCache: false };
     }
 
     const cached =
       (threadId ? this.state.getThreadProject(threadId) : null) ??
-      (parentThreadId ? this.state.getThreadProject(parentThreadId) : null);
-    if (cached && threadId) this.state.rememberThreadProject(threadId, cached);
+      (parentThreadId ? this.state.getThreadProject(parentThreadId) : null) ??
+      (workflowRunId ? this.state.getThreadProject(`wf:${workflowRunId}`) : null) ??
+      (parentWorkflowRunId ? this.state.getThreadProject(`wf:${parentWorkflowRunId}`) : null);
+    if (cached) {
+      if (threadId) this.state.rememberThreadProject(threadId, cached);
+      if (workflowRunId) this.state.rememberThreadProject(`wf:${workflowRunId}`, cached);
+    }
     return { projectId: cached, fromCache: cached !== null };
   }
 
