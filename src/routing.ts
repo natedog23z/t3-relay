@@ -34,6 +34,8 @@ export interface TargetDefinition {
   readonly anthropicVersion?: string;
   /** claude-routine only: anthropic-beta header (default experimental-cc-routine-2026-04-01). */
   readonly anthropicBeta?: string;
+  /** webhook only: enrich events with live T3 workflow/thread metadata & sync active runs. Default false. */
+  readonly enrich?: boolean;
 }
 
 /**
@@ -60,6 +62,7 @@ export interface ResolvedTarget {
   readonly coalesceMs?: number;
   readonly anthropicVersion?: string;
   readonly anthropicBeta?: string;
+  readonly enrich?: boolean;
 }
 
 export interface TargetSettings {
@@ -68,6 +71,7 @@ export interface TargetSettings {
   readonly coalesceMs: number;
   readonly anthropicVersion: string;
   readonly anthropicBeta: string;
+  readonly enrich?: boolean;
 }
 
 /**
@@ -75,7 +79,7 @@ export interface TargetSettings {
  * A target without any of the new fields behaves exactly like a pre-Phase-1 webhook target.
  */
 export function targetSettings(
-  t: Pick<ResolvedTarget, "adapter" | "filter" | "coalesceMs" | "anthropicVersion" | "anthropicBeta">,
+  t: Pick<ResolvedTarget, "adapter" | "filter" | "coalesceMs" | "anthropicVersion" | "anthropicBeta" | "enrich">,
 ): TargetSettings {
   const adapter: TargetAdapter = t.adapter ?? "webhook";
   const routine = adapter === "claude-routine";
@@ -85,6 +89,7 @@ export function targetSettings(
     coalesceMs: t.coalesceMs ?? (routine ? DEFAULT_ROUTINE_COALESCE_MS : 0),
     anthropicVersion: t.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION,
     anthropicBeta: t.anthropicBeta ?? DEFAULT_ANTHROPIC_BETA,
+    ...(!routine && t.enrich === true ? { enrich: true } : {}),
   };
 }
 
@@ -124,7 +129,7 @@ export function parseRoutesFile(raw: unknown, file = "routes.json"): RoutesFile 
   const names = new Set<string>();
   for (const [i, t] of obj.targets.entries()) {
     if (!t || typeof t !== "object") fail(file, `targets[${i}] must be an object`);
-    const { name, url, keychainService, adapter, filter, coalesceMs, anthropicVersion, anthropicBeta } =
+    const { name, url, keychainService, adapter, filter, coalesceMs, anthropicVersion, anthropicBeta, enrich } =
       t as Record<string, unknown>;
     if (typeof name !== "string" || !TARGET_NAME_RE.test(name)) {
       fail(file, `targets[${i}].name must match ${TARGET_NAME_RE}`);
@@ -168,6 +173,14 @@ export function parseRoutesFile(raw: unknown, file = "routes.json"): RoutesFile 
         fail(file, `targets[${i}].${key} is only valid with adapter "claude-routine"`);
       }
     }
+    if (enrich !== undefined) {
+      if (typeof enrich !== "boolean") {
+        fail(file, `targets[${i}].enrich must be a boolean`);
+      }
+      if (enrich && (adapter ?? "webhook") === "claude-routine") {
+        fail(file, `targets[${i}].enrich is not allowed on adapter "claude-routine"`);
+      }
+    }
     names.add(name);
     const def: {
       -readonly [K in keyof TargetDefinition]: TargetDefinition[K];
@@ -177,6 +190,7 @@ export function parseRoutesFile(raw: unknown, file = "routes.json"): RoutesFile 
     if (coalesceMs !== undefined) def.coalesceMs = coalesceMs as number;
     if (anthropicVersion !== undefined) def.anthropicVersion = anthropicVersion as string;
     if (anthropicBeta !== undefined) def.anthropicBeta = anthropicBeta as string;
+    if (enrich !== undefined) def.enrich = enrich as boolean;
     targets.push(def);
   }
 

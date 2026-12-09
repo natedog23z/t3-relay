@@ -11,6 +11,7 @@ import {
 } from "./mcpClient.ts";
 import { RELAY_BATCH_TYPE } from "./claudeRoutine.ts";
 import { DeliveryDispatcher, type EventForwarder } from "./delivery.ts";
+import { EventEnricher, McpWorkflowReader, type T3WorkflowReader } from "./enricher.ts";
 import { PhaseFilter } from "./phaseFilter.ts";
 import { LEGACY_TARGET_NAME, Router, targetSettings, type RoutingTable } from "./routing.ts";
 import type { StateStore } from "./state.ts";
@@ -78,6 +79,10 @@ export interface RelayDependencies {
    * Defaults to t3_thread_read / t3_thread_list over `client`.
    */
   readonly threadReader?: T3ThreadReader;
+  /** Read-only T3 workflow access for `enrich: true` targets (injectable for tests). */
+  readonly workflowReader?: T3WorkflowReader;
+  /** Interval (ms) for polling active workflows for `enrich: true` targets. Default 5000. */
+  readonly workflowSyncIntervalMs?: number;
 }
 
 /** Synthetic heartbeat sent directly to each active target (never fanned out by the Router). */
@@ -134,13 +139,20 @@ export class T3Relay {
   private pendingGaps: GapDetail[] = [];
   private gapFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private workflowSyncTimer: ReturnType<typeof setInterval> | null = null;
+  private workflowSyncStartupTimer: ReturnType<typeof setTimeout> | null = null;
+  private workflowSyncPromise: Promise<unknown> | null = null;
+  private readonly workflowSyncIntervalMs: number;
   private readonly now: () => number;
   private started = false;
   /** Targets with filter "actionable" (phase-filtered; stall checks instead of blind ticks). */
   private readonly actionableTargets: ReadonlySet<string>;
   /** Targets with filter "workflow" (only workflow transitions + PR wakes; no thread settles or ticks). */
   private readonly workflowTargets: ReadonlySet<string>;
+  /** Targets with enrich: true (observability boards receiving workflow/thread metadata & live step sync). */
+  private readonly enrichedTargets: ReadonlySet<string>;
   readonly phaseFilter: PhaseFilter;
+  readonly enricher: EventEnricher;
   private stallCheckPromise: Promise<unknown> | null = null;
 
   constructor(deps: RelayDependencies) {
@@ -166,11 +178,23 @@ export class T3Relay {
     this.workflowTargets = new Set(
       routing.targets.filter((t) => targetSettings(t).filter === "workflow").map((t) => t.name),
     );
+    this.enrichedTargets = new Set(
+      routing.targets.filter((t) => targetSettings(t).enrich).map((t) => t.name),
+    );
+    this.workflowSyncIntervalMs = deps.workflowSyncIntervalMs ?? 5_000;
     this.now = deps.now ?? Date.now;
+    const threadReader = deps.threadReader ?? new McpThreadReader(deps.client, deps.config.threadReadTimeoutMs);
     this.phaseFilter = new PhaseFilter({
-      reader: deps.threadReader ?? new McpThreadReader(deps.client, deps.config.threadReadTimeoutMs),
+      reader: threadReader,
       logger: deps.logger,
       stallThresholdMs: deps.config.stallThresholdMs,
+      machineName: deps.config.machineName,
+      now: this.now,
+    });
+    this.enricher = new EventEnricher({
+      workflowReader: deps.workflowReader ?? new McpWorkflowReader(deps.client, Math.min(deps.config.threadReadTimeoutMs, 2_500)),
+      threadReader,
+      logger: deps.logger,
       machineName: deps.config.machineName,
       now: this.now,
     });
@@ -234,6 +258,15 @@ export class T3Relay {
     if (this.config.tickIntervalMs > 0) {
       this.tickTimer = setInterval(() => this.tick(), this.config.tickIntervalMs);
     }
+    if (this.enrichedTargets.size > 0 && this.workflowSyncIntervalMs > 0) {
+      this.workflowSyncStartupTimer = setTimeout(() => {
+        this.workflowSyncStartupTimer = null;
+        void this.syncWorkflows();
+      }, 1_000);
+      this.workflowSyncTimer = setInterval(() => {
+        void this.syncWorkflows();
+      }, this.workflowSyncIntervalMs);
+    }
     this.discoveryLoopPromise = this.runDiscoveryLoop();
   }
 
@@ -248,12 +281,21 @@ export class T3Relay {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
+    if (this.workflowSyncStartupTimer) {
+      clearTimeout(this.workflowSyncStartupTimer);
+      this.workflowSyncStartupTimer = null;
+    }
+    if (this.workflowSyncTimer) {
+      clearInterval(this.workflowSyncTimer);
+      this.workflowSyncTimer = null;
+    }
     this.stopController.abort();
     for (const worker of this.workers.values()) {
       worker.controller.abort();
     }
     const allPromises: Array<Promise<unknown>> = [
       this.stallCheckPromise ?? Promise.resolve(),
+      this.workflowSyncPromise ?? Promise.resolve(),
       this.discoveryLoopPromise ?? Promise.resolve(),
       ...Array.from(this.workers.values()).map((w) => w.promise),
     ];
@@ -612,12 +654,26 @@ export class T3Relay {
     try {
       const decision = this.router.route(outbound);
       const plain = decision.targets.filter(
-        (t) => !this.actionableTargets.has(t) && !this.workflowTargets.has(t),
+        (t) =>
+          !this.actionableTargets.has(t) &&
+          !this.workflowTargets.has(t) &&
+          !this.enrichedTargets.has(t),
+      );
+      const enriched = decision.targets.filter(
+        (t) =>
+          this.enrichedTargets.has(t) &&
+          !this.actionableTargets.has(t) &&
+          !this.workflowTargets.has(t),
       );
       const actionable = decision.targets.filter((t) => this.actionableTargets.has(t));
       const workflowOnly = decision.targets.filter((t) => this.workflowTargets.has(t));
       const dispatchOptions = { groupKey: decision.projectId };
       const accepted = this.dispatcher.dispatch(outbound, plain, dispatchOptions);
+
+      if (enriched.length > 0) {
+        const enrichedEvent = await this.enricher.enrich(outbound, signal);
+        accepted.push(...this.dispatcher.dispatch(enrichedEvent, enriched, dispatchOptions));
+      }
 
       if (actionable.length > 0) {
         // Actionable targets "see" the project even when the event is filtered out, so the
@@ -861,5 +917,48 @@ export class T3Relay {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  /**
+   * Polls T3 Code's active workflows every few seconds for `enrich: true` targets so Mission
+   * Control reflects step starts/transitions in near-real-time (even during long-running steps).
+   */
+  async syncWorkflows(): Promise<number> {
+    if (this.stopController.signal.aborted || this.enrichedTargets.size === 0) return 0;
+    if (this.workflowSyncPromise) return 0;
+
+    const task = (async () => {
+      const events = await this.enricher.pollWorkflowChanges(
+        (runId) => this.state.getThreadProject(`wf:${runId}`),
+        this.stopController.signal,
+      );
+      if (this.stopController.signal.aborted || events.length === 0) return 0;
+
+      const targets = Array.from(this.enrichedTargets);
+      let queued = 0;
+      for (const evt of events) {
+        const decision = this.router.route(evt);
+        const matched = decision.targets.filter((t) => this.enrichedTargets.has(t));
+        const dest = matched.length > 0 ? matched : targets;
+        const accepted = this.dispatcher.dispatch(evt, dest, { groupKey: decision.projectId });
+        queued += accepted.length;
+      }
+      if (queued > 0) {
+        this.logger.info("workflow state synced for enriched targets", { count: events.length, queued, targets });
+      }
+      return queued;
+    })()
+      .catch((err) => {
+        if (!this.stopController.signal.aborted) {
+          this.logger.warn("workflow sync failed", { error: err instanceof Error ? err.message : String(err) });
+        }
+        return 0;
+      })
+      .finally(() => {
+        if (this.workflowSyncPromise === task) this.workflowSyncPromise = null;
+      });
+
+    this.workflowSyncPromise = task;
+    return task;
   }
 }
