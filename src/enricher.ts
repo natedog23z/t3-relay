@@ -666,7 +666,7 @@ export class EventEnricher {
     let recentEndedCount = 0;
 
     for (const run of runs) {
-      if (QUIET_WORKFLOWS.has(run.workflow) && run.status === "completed") continue;
+      if (QUIET_WORKFLOWS.has(run.workflow) && run.status !== "paused" && run.status !== "stopped") continue;
       if (ACTIVE_WORKFLOW_STATUSES.has(run.status)) {
         candidates.push(run);
         continue;
