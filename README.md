@@ -165,6 +165,60 @@ outage therefore fails fast. The dead-letter files are
 `data.projectIds` lists the projects whose events were delivered to this target within the
 window (sorted; it can be empty when those events had no resolvable project).
 
+### Claude routine targets (`adapter: "claude-routine"`)
+
+A target can fire a Claude Code routine instead of a Grok Bot webhook. Webhook targets are
+unchanged: `adapter` defaults to `"webhook"`, with `filter: "none"` and `coalesceMs: 0`.
+
+```json
+{
+  "name": "claude",
+  "url": "https://api.anthropic.com/v1/claude_code/routines/<routineId>/fire",
+  "keychainService": "t3-relay-claude",
+  "adapter": "claude-routine",
+  "filter": "actionable",
+  "coalesceMs": 20000
+}
+```
+
+| Field | Default (routine / webhook) | Meaning |
+| --- | --- | --- |
+| `adapter` | `"webhook"` | `"claude-routine"` POSTs `{"text": "<IDs-only JSON>"}` to the routine's `/fire` URL. |
+| `filter` | `"actionable"` / `"none"` | `"actionable"` forwards wakes only (below). Webhook targets can opt in too. |
+| `coalesceMs` | `20000` / `0` | Per-project group window. 2+ events in one window become one `relay.batch` fire. |
+| `anthropicVersion` | `"2023-06-01"` | `anthropic-version` header (routine targets only). |
+| `anthropicBeta` | `"experimental-cc-routine-2026-04-01"` | `anthropic-beta` header (routine targets only). |
+
+- **Token:** the routine token lives in the Keychain under `keychainService`, like a webhook
+  secret: `./scripts/add-target.sh --adapter claude-routine claude <fire-url> t3-relay-claude`. It is
+  sent only as `Authorization: Bearer`, and is never logged.
+- **IDs-only payload:** the fire text carries `source`, `machine`, `eventId`, `type`, `timestamp`
+  and a `data` subset of ID/enum fields (`projectId`, `threadId`, `parentThreadId`, `outcome`,
+  `prNumber`, `prUrl`, `headSha`, `phase`, `stallKind`, `reason`, `affectedEventTypes`,
+  `lastActivityAt`). Values with spaces or other free-text characters are dropped, so PR comments,
+  commit messages, titles, user text and transcripts never reach the routine. A batch is
+  `{ ..., "type": "relay.batch", "projectId", "events": [<same shape>] }`.
+- **Errors:** `2xx` delivered; `429` honours `Retry-After` (else backoff); `5xx`, `408` and network
+  errors retry until the delivery deadline; `401`, `403` and `410` (expired token, forbidden, retired
+  beta header) and other `4xx` fail at once with a loud `error` log naming the target and status,
+  and the event goes straight to `dead-letter.<name>.ndjson`.
+- **`filter: "actionable"`:** always forwards `thread.needs_input`, `pr.watch_wake`, `relay.gap`,
+  `workflow.run_paused` and `workflow.run_ended`. A `thread.run_settled` is forwarded when its
+  outcome is `failed` or `interrupted`; for a completed run the relay reads the thread
+  (read-only `t3_thread_read` with `T3_MCP_TOKEN`) and drops it when the latest
+  `STATUS [<tag>] <phase>:` line is an intermediate phase (`setup`, `plan`, `plan-review`, `build`,
+  `pr`, `qa`, `ci`, `cleanup`). `ready-to-merge`, `blocked`, `done` or no STATUS line is forwarded with
+  `phase` (and `prNumber` / `headSha` from the line) attached. If the read fails, the event is
+  forwarded anyway (fail-open). Other event types are dropped.
+- **Stalls instead of ticks:** actionable targets get no blind `relay.tick`. On each tick the relay
+  lists the target's active projects (`t3_thread_list`) and queues an IDs-only `relay.stall` for any
+  `[epic-…]`/`[slice-…]` top-level thread whose latest phase is not `done`, idle for
+  `STALL_THRESHOLD_MINUTES` (default `10`) with no running child or pending background task. Each
+  stall is sent once per thread, phase and idle spell. Read failures skip the check (no false stalls).
+  `THREAD_READ_TIMEOUT_MS` (default `5000`) bounds each read.
+- **Coalescing:** the open window is persisted to `targets/<name>.coalesce.json` and flushed onto
+  the durable queue on shutdown or on the next start, so nothing is lost.
+
 ### Adding a target
 
 ```sh

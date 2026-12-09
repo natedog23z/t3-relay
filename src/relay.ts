@@ -4,11 +4,15 @@ import type { RotatingLogger } from "./logger.ts";
 import {
   McpEventsClient,
   McpRpcError,
+  McpThreadReader,
   type McpEventOccurrence,
   type McpEventTypeDescriptor,
+  type T3ThreadReader,
 } from "./mcpClient.ts";
+import { RELAY_BATCH_TYPE } from "./claudeRoutine.ts";
 import { DeliveryDispatcher, type EventForwarder } from "./delivery.ts";
-import { LEGACY_TARGET_NAME, Router, type RoutingTable } from "./routing.ts";
+import { PhaseFilter } from "./phaseFilter.ts";
+import { LEGACY_TARGET_NAME, Router, targetSettings, type RoutingTable } from "./routing.ts";
 import type { StateStore } from "./state.ts";
 import type { OutboundRelayEvent } from "./webhook.ts";
 
@@ -69,6 +73,11 @@ export interface RelayDependencies {
   readonly forwarder?: EventForwarder;
   /** Clock (epoch ms) for relay.tick activity and windows. Defaults to Date.now; tests fake it. */
   readonly now?: () => number;
+  /**
+   * Read-only T3 thread access for `filter: "actionable"` targets (phase filter + stall check).
+   * Defaults to t3_thread_read / t3_thread_list over `client`.
+   */
+  readonly threadReader?: T3ThreadReader;
 }
 
 /** Synthetic heartbeat sent directly to each active target (never fanned out by the Router). */
@@ -105,6 +114,7 @@ export function singleTargetSetup(
     maxRetryMs: config.deliveryMaxRetryMs,
     logger,
     persistEnabled: state.persistEnabled,
+    machineName: config.machineName,
     makeForwarder: () => forwarder,
   });
   return { routing, dispatcher };
@@ -126,27 +136,52 @@ export class T3Relay {
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private readonly now: () => number;
   private started = false;
+  /** Targets with filter "actionable" (phase-filtered; stall checks instead of blind ticks). */
+  private readonly actionableTargets: ReadonlySet<string>;
+  readonly phaseFilter: PhaseFilter;
+  private stallCheckPromise: Promise<unknown> | null = null;
 
   constructor(deps: RelayDependencies) {
     this.config = deps.config;
     this.client = deps.client;
     this.state = deps.state;
     this.logger = deps.logger;
+    let routing: RoutingTable;
     if (deps.dispatcher && deps.routing) {
       this.dispatcher = deps.dispatcher;
-      this.router = new Router(deps.routing, deps.state);
+      routing = deps.routing;
     } else if (deps.forwarder) {
       const setup = singleTargetSetup(deps.config, deps.state, deps.forwarder, deps.logger);
       this.dispatcher = setup.dispatcher;
-      this.router = new Router(setup.routing, deps.state);
+      routing = setup.routing;
     } else {
       throw new Error("T3Relay requires either dispatcher+routing or forwarder");
     }
+    this.router = new Router(routing, deps.state);
+    this.actionableTargets = new Set(
+      routing.targets.filter((t) => targetSettings(t).filter === "actionable").map((t) => t.name),
+    );
     this.now = deps.now ?? Date.now;
+    this.phaseFilter = new PhaseFilter({
+      reader: deps.threadReader ?? new McpThreadReader(deps.client, deps.config.threadReadTimeoutMs),
+      logger: deps.logger,
+      stallThresholdMs: deps.config.stallThresholdMs,
+      machineName: deps.config.machineName,
+      now: this.now,
+    });
     // Activity for relay.tick: only successful deliveries of forwarded T3 events count. relay.*
     // events (relay.tick itself, relay.gap) never do, and failed/dead-lettered deliveries never
     // reach this listener.
     this.dispatcher.onDelivered((target, event) => {
+      if (event.type === RELAY_BATCH_TYPE) {
+        // A coalesced batch counts as delivery of each forwarded T3 event inside it.
+        const members = (event.data as { events?: unknown } | null)?.events;
+        for (const member of Array.isArray(members) ? (members as OutboundRelayEvent[]) : []) {
+          if (!member || typeof member.type !== "string" || member.type.startsWith("relay.")) continue;
+          this.state.recordTargetActivity(target, this.projectIdOf(member.data), this.now());
+        }
+        return;
+      }
       if (event.type.startsWith("relay.")) return;
       this.state.recordTargetActivity(target, this.projectIdOf(event.data), this.now());
     });
@@ -209,6 +244,7 @@ export class T3Relay {
       worker.controller.abort();
     }
     const allPromises: Array<Promise<unknown>> = [
+      this.stallCheckPromise ?? Promise.resolve(),
       this.discoveryLoopPromise ?? Promise.resolve(),
       ...Array.from(this.workers.values()).map((w) => w.promise),
     ];
@@ -566,7 +602,31 @@ export class T3Relay {
 
     try {
       const decision = this.router.route(outbound);
-      const accepted = this.dispatcher.dispatch(outbound, decision.targets);
+      const plain = decision.targets.filter((t) => !this.actionableTargets.has(t));
+      const actionable = decision.targets.filter((t) => this.actionableTargets.has(t));
+      const dispatchOptions = { groupKey: decision.projectId };
+      const accepted = this.dispatcher.dispatch(outbound, plain, dispatchOptions);
+
+      if (actionable.length > 0) {
+        // Actionable targets "see" the project even when the event is filtered out, so the
+        // stall check covers projects whose every run so far ended at an intermediate phase.
+        if (!outbound.type.startsWith("relay.")) {
+          for (const t of actionable) this.state.recordTargetActivity(t, decision.projectId, this.now());
+        }
+        const verdict = await this.phaseFilter.evaluate(outbound, signal);
+        if (verdict.forward) {
+          accepted.push(...this.dispatcher.dispatch(verdict.event, actionable, dispatchOptions));
+        } else {
+          this.logger.info("event filtered for actionable targets", {
+            eventId: outbound.eventId,
+            type: outbound.type,
+            projectId: decision.projectId,
+            targets: actionable,
+            reason: verdict.reason,
+          });
+        }
+      }
+
       this.logger.debug("event routed", {
         eventId: outbound.eventId,
         type: outbound.type,
@@ -600,9 +660,20 @@ export class T3Relay {
     this.state.pruneTargetActivity(cutoff);
 
     const queued: string[] = [];
+    const stallTargets: Array<{ target: string; projectIds: string[] }> = [];
     for (const target of this.dispatcher.targetNames) {
       const activity = this.state.getTargetActivity(target);
       if (!activity || activity.lastDeliveredAt < cutoff) continue;
+
+      if (this.actionableTargets.has(target)) {
+        // No blind heartbeat for actionable targets: a local stall check runs instead.
+        const projectIds = Array.from(activity.projects)
+          .filter(([, at]) => at >= cutoff)
+          .map(([projectId]) => projectId)
+          .sort();
+        if (projectIds.length > 0) stallTargets.push({ target, projectIds });
+        continue;
+      }
 
       const projectIds = Array.from(activity.projects)
         .filter(([, at]) => at >= cutoff)
@@ -633,7 +704,54 @@ export class T3Relay {
         });
       }
     }
-    this.logger.info("relay.tick", { queuedTargets: queued });
+    this.logger.info("relay.tick", { queuedTargets: queued, stallCheckTargets: stallTargets.map((s) => s.target) });
+    if (stallTargets.length > 0 && !this.stallCheckPromise) {
+      const run = this.runStallCheck(stallTargets)
+        .catch((err) => {
+          this.logger.warn("stall check failed", { error: err instanceof Error ? err.message : String(err) });
+          return [];
+        })
+        .finally(() => {
+          if (this.stallCheckPromise === run) this.stallCheckPromise = null;
+        });
+      this.stallCheckPromise = run;
+    }
+    return queued;
+  }
+
+  /** Resolves when the stall check started by the last tick() (if any) finishes. */
+  async waitForStallCheck(): Promise<void> {
+    await this.stallCheckPromise;
+  }
+
+  /**
+   * Stall check for actionable targets: reads each active project once, then queues any new
+   * IDs-only relay.stall event to each target watching that project. Read errors skip quietly.
+   * Returns the eventIds queued.
+   */
+  async runStallCheck(
+    targets: ReadonlyArray<{ readonly target: string; readonly projectIds: ReadonlyArray<string> }>,
+  ): Promise<string[]> {
+    const queued: string[] = [];
+    for (const { target, projectIds } of targets) {
+      for (const projectId of projectIds) {
+        if (this.stopController.signal.aborted) return queued;
+        const stalls = await this.phaseFilter.findStalls(target, projectId, this.stopController.signal);
+        for (const stall of stalls) {
+          try {
+            if (this.dispatcher.dispatch(stall, [target], { groupKey: projectId }).length > 0) {
+              queued.push(stall.eventId);
+            }
+          } catch (err) {
+            this.logger.error("relay.stall could not be queued", {
+              target,
+              eventId: stall.eventId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      }
+    }
     return queued;
   }
 

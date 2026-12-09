@@ -55,7 +55,7 @@ export function verifySignature(rawBody: string, secret: string, signatureHeader
   return crypto.timingSafeEqual(a, b);
 }
 
-function parseRetryAfterMs(header: string | null): number | null {
+export function parseRetryAfterMs(header: string | null): number | null {
   if (!header) return null;
   const seconds = Number(header.trim());
   if (Number.isFinite(seconds) && seconds >= 0) {
@@ -68,7 +68,7 @@ function parseRetryAfterMs(header: string | null): number | null {
   return null;
 }
 
-async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+export async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0 || signal.aborted) return;
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => {

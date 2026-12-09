@@ -10,10 +10,30 @@ export const LEGACY_TARGET_NAME = "jake";
 
 const TARGET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
+export type TargetAdapter = "webhook" | "claude-routine";
+export type TargetFilter = "none" | "actionable";
+
+export const TARGET_ADAPTERS: ReadonlyArray<TargetAdapter> = ["webhook", "claude-routine"];
+export const TARGET_FILTERS: ReadonlyArray<TargetFilter> = ["none", "actionable"];
+export const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
+export const DEFAULT_ANTHROPIC_BETA = "experimental-cc-routine-2026-04-01";
+/** Default group/coalesce window for claude-routine targets (ms). */
+export const DEFAULT_ROUTINE_COALESCE_MS = 20_000;
+
 export interface TargetDefinition {
   readonly name: string;
   readonly url: string;
   readonly keychainService: string;
+  /** Delivery adapter. Default "webhook" (signed Grok Bot POST). */
+  readonly adapter?: TargetAdapter;
+  /** Event filter. Default "actionable" for claude-routine, "none" for webhook. */
+  readonly filter?: TargetFilter;
+  /** Per-project group window (ms). Default 20000 for claude-routine, 0 for webhook. */
+  readonly coalesceMs?: number;
+  /** claude-routine only: anthropic-version header (default 2023-06-01). */
+  readonly anthropicVersion?: string;
+  /** claude-routine only: anthropic-beta header (default experimental-cc-routine-2026-04-01). */
+  readonly anthropicBeta?: string;
 }
 
 /**
@@ -33,6 +53,39 @@ export interface ResolvedTarget {
   readonly url: string | undefined;
   readonly secret: string | undefined;
   readonly deadLetterFile: string;
+  /** Omitted = "webhook" (legacy .env target and older call sites). */
+  readonly adapter?: TargetAdapter;
+  /** Omitted = default for the adapter (see targetSettings). */
+  readonly filter?: TargetFilter;
+  readonly coalesceMs?: number;
+  readonly anthropicVersion?: string;
+  readonly anthropicBeta?: string;
+}
+
+export interface TargetSettings {
+  readonly adapter: TargetAdapter;
+  readonly filter: TargetFilter;
+  readonly coalesceMs: number;
+  readonly anthropicVersion: string;
+  readonly anthropicBeta: string;
+}
+
+/**
+ * Effective adapter/filter/coalesce settings for a target, applying the adapter defaults.
+ * A target without any of the new fields behaves exactly like a pre-Phase-1 webhook target.
+ */
+export function targetSettings(
+  t: Pick<ResolvedTarget, "adapter" | "filter" | "coalesceMs" | "anthropicVersion" | "anthropicBeta">,
+): TargetSettings {
+  const adapter: TargetAdapter = t.adapter ?? "webhook";
+  const routine = adapter === "claude-routine";
+  return {
+    adapter,
+    filter: t.filter ?? (routine ? "actionable" : "none"),
+    coalesceMs: t.coalesceMs ?? (routine ? DEFAULT_ROUTINE_COALESCE_MS : 0),
+    anthropicVersion: t.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION,
+    anthropicBeta: t.anthropicBeta ?? DEFAULT_ANTHROPIC_BETA,
+  };
 }
 
 export interface RoutingTable {
@@ -71,7 +124,8 @@ export function parseRoutesFile(raw: unknown, file = "routes.json"): RoutesFile 
   const names = new Set<string>();
   for (const [i, t] of obj.targets.entries()) {
     if (!t || typeof t !== "object") fail(file, `targets[${i}] must be an object`);
-    const { name, url, keychainService } = t as Record<string, unknown>;
+    const { name, url, keychainService, adapter, filter, coalesceMs, anthropicVersion, anthropicBeta } =
+      t as Record<string, unknown>;
     if (typeof name !== "string" || !TARGET_NAME_RE.test(name)) {
       fail(file, `targets[${i}].name must match ${TARGET_NAME_RE}`);
     }
@@ -90,8 +144,40 @@ export function parseRoutesFile(raw: unknown, file = "routes.json"): RoutesFile 
         fail(file, `targets[${i}] must not contain "${forbidden}"; secrets belong in the Keychain`);
       }
     }
+    if (adapter !== undefined && !TARGET_ADAPTERS.includes(adapter as TargetAdapter)) {
+      fail(file, `targets[${i}].adapter must be one of ${TARGET_ADAPTERS.join(", ")}`);
+    }
+    if (filter !== undefined && !TARGET_FILTERS.includes(filter as TargetFilter)) {
+      fail(file, `targets[${i}].filter must be one of ${TARGET_FILTERS.join(", ")}`);
+    }
+    if (
+      coalesceMs !== undefined &&
+      (typeof coalesceMs !== "number" || !Number.isSafeInteger(coalesceMs) || coalesceMs < 0)
+    ) {
+      fail(file, `targets[${i}].coalesceMs must be a non-negative integer (ms)`);
+    }
+    for (const [key, value] of [
+      ["anthropicVersion", anthropicVersion],
+      ["anthropicBeta", anthropicBeta],
+    ] as const) {
+      if (value === undefined) continue;
+      if (typeof value !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(value)) {
+        fail(file, `targets[${i}].${key} must be a non-empty header token`);
+      }
+      if ((adapter ?? "webhook") !== "claude-routine") {
+        fail(file, `targets[${i}].${key} is only valid with adapter "claude-routine"`);
+      }
+    }
     names.add(name);
-    targets.push({ name, url, keychainService });
+    const def: {
+      -readonly [K in keyof TargetDefinition]: TargetDefinition[K];
+    } = { name, url, keychainService };
+    if (adapter !== undefined) def.adapter = adapter as TargetAdapter;
+    if (filter !== undefined) def.filter = filter as TargetFilter;
+    if (coalesceMs !== undefined) def.coalesceMs = coalesceMs as number;
+    if (anthropicVersion !== undefined) def.anthropicVersion = anthropicVersion as string;
+    if (anthropicBeta !== undefined) def.anthropicBeta = anthropicBeta as string;
+    targets.push(def);
   }
 
   const routes: Record<string, string[]> = {};
@@ -188,6 +274,7 @@ export function buildRoutingTable(
       url: def.url,
       secret,
       deadLetterFile: defaultDeadLetterFileFor(config, def.name),
+      ...targetSettings(def),
     });
   }
   if (missing.length > 0) {

@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Coalescer } from "./coalescer.ts";
 import type { RotatingLogger } from "./logger.ts";
-import type { ResolvedTarget } from "./routing.ts";
+import { targetSettings, type ResolvedTarget } from "./routing.ts";
 import { appendDeadLetterFile, writeFileAtomic } from "./state.ts";
 import type { DeliveryResult, ForwardOptions, OutboundRelayEvent } from "./webhook.ts";
 
@@ -86,6 +87,27 @@ export class TargetQueue {
 
   hasDone(eventId: string): boolean {
     return this.doneSet.has(eventId);
+  }
+
+  isQueued(eventId: string): boolean {
+    return this.queuedIds.has(eventId);
+  }
+
+  /**
+   * Records eventIds as finished without delivering them (members of a coalesced relay.batch),
+   * so a replay of any member is deduped like any delivered event.
+   */
+  markDone(eventIds: ReadonlyArray<string>): void {
+    let changed = false;
+    for (const id of eventIds) {
+      if (this.doneSet.has(id) || this.queuedIds.has(id)) continue;
+      this.doneSet.add(id);
+      this.doneOrder.push({ id, at: Date.now() });
+      changed = true;
+    }
+    if (!changed) return;
+    this.trimDone();
+    this.save();
   }
 
   private load(): void {
@@ -263,6 +285,22 @@ export interface DispatcherOptions {
   readonly logger: RotatingLogger;
   readonly persistEnabled: boolean;
   readonly makeForwarder: (target: ResolvedTarget) => EventForwarder;
+  /** Used for the machine field of synthetic relay.batch events. */
+  readonly machineName?: string;
+}
+
+export interface DispatchOptions {
+  /** Coalesce group (resolved projectId). Defaults to data.projectId, else "_global". */
+  readonly groupKey?: string | null;
+}
+
+/** Events that never wait in a coalesce window. */
+const COALESCE_BYPASS_TYPES: ReadonlySet<string> = new Set(["relay.tick"]);
+
+function dataProjectId(data: unknown): string | null {
+  if (!data || typeof data !== "object") return null;
+  const v = (data as Record<string, unknown>).projectId;
+  return typeof v === "string" && v.length > 0 ? v : null;
 }
 
 /** Listener for successful deliveries: target name + the delivered event. */
@@ -271,6 +309,7 @@ export type DeliveryListener = (target: string, event: OutboundRelayEvent) => vo
 /** Owns one TargetQueue per target and fans events out to them. */
 export class DeliveryDispatcher {
   private readonly queues = new Map<string, TargetQueue>();
+  private readonly coalescers = new Map<string, Coalescer>();
   private readonly controller = new AbortController();
   private readonly listeners: DeliveryListener[] = [];
   private started = false;
@@ -292,7 +331,27 @@ export class DeliveryDispatcher {
           },
         }),
       );
+      const { coalesceMs } = targetSettings(target);
+      if (coalesceMs > 0) {
+        this.coalescers.set(
+          target.name,
+          new Coalescer({
+            target: target.name,
+            windowMs: coalesceMs,
+            sink: this.queues.get(target.name)!,
+            stateFile: path.join(options.stateDir, "targets", `${target.name}.coalesce.json`),
+            persistEnabled: options.persistEnabled,
+            logger: options.logger,
+            machineName: options.machineName,
+          }),
+        );
+      }
     }
+  }
+
+  /** Coalescer for a target with coalesceMs > 0 (diagnostics/tests). */
+  coalescer(name: string): Coalescer | undefined {
+    return this.coalescers.get(name);
   }
 
   /** Registers a listener called after every successful (2xx) delivery to any target. */
@@ -309,15 +368,26 @@ export class DeliveryDispatcher {
   }
 
   /**
-   * Durably enqueues `event` on each named target. Throws (so the caller does NOT advance its
-   * cursor) if a name is unknown or persisting fails.
+   * Durably enqueues `event` on each named target (or, for a target with coalesceMs > 0, into
+   * its persisted group window). Throws (so the caller does NOT advance its cursor) if a name is
+   * unknown or persisting fails.
    */
-  dispatch(event: OutboundRelayEvent, targetNames: ReadonlyArray<string>): string[] {
+  dispatch(
+    event: OutboundRelayEvent,
+    targetNames: ReadonlyArray<string>,
+    options: DispatchOptions = {},
+  ): string[] {
     const accepted: string[] = [];
     for (const name of targetNames) {
       const q = this.queues.get(name);
       if (!q) throw new Error(`Unknown delivery target: ${name}`);
-      if (q.enqueue(event)) accepted.push(name);
+      const coalescer = this.coalescers.get(name);
+      if (coalescer && !COALESCE_BYPASS_TYPES.has(event.type)) {
+        const groupKey = options.groupKey !== undefined ? options.groupKey : dataProjectId(event.data);
+        if (coalescer.add(event, groupKey)) accepted.push(name);
+      } else if (q.enqueue(event)) {
+        accepted.push(name);
+      }
     }
     return accepted;
   }
@@ -329,11 +399,14 @@ export class DeliveryDispatcher {
   }
 
   async stop(): Promise<void> {
+    // Open group windows go onto the durable queues first, so shutdown never drops them.
+    for (const c of this.coalescers.values()) c.flushAll();
     this.controller.abort();
     await Promise.allSettled(Array.from(this.queues.values()).map((q) => q.stopped()));
   }
 
   async waitForIdle(): Promise<void> {
+    await Promise.all(Array.from(this.coalescers.values()).map((c) => c.waitForIdle()));
     await Promise.all(Array.from(this.queues.values()).map((q) => q.waitForIdle()));
   }
 }

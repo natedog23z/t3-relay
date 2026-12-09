@@ -25,6 +25,9 @@ export class MockT3McpServer {
   epoch = "e1";
   seq = 0;
   buffer: StoredEvent[] = [];
+  /** Optional MCP tools/call handler (read-only thread tools); absent = -32601 like before. */
+  toolHandler: ((name: string, args: Record<string, unknown>) => unknown) | null = null;
+  toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
   streamRequests: Array<{ name: string; args: Record<string, unknown>; cursor: string | null }> = [];
   pollRequests: Array<{ name: string; args: Record<string, unknown>; cursor: string | null }> = [];
   private liveClients = new Set<{
@@ -142,6 +145,21 @@ export class MockT3McpServer {
             error: { code: -32020, message: "Missing or mismatched MCP headers" },
           }),
         );
+        return;
+      }
+
+      if (body.method === "tools/call" && this.toolHandler) {
+        const name = String(body.params?.name ?? "");
+        const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
+        this.toolCalls.push({ name, args });
+        let result: Record<string, unknown>;
+        try {
+          result = { content: [{ type: "text", text: JSON.stringify(this.toolHandler(name, args)) }] };
+        } catch (err) {
+          result = { isError: true, content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }] };
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
         return;
       }
 

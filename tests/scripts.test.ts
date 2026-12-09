@@ -30,6 +30,24 @@ describe("shell scripts", () => {
     }
   });
 
+  it("add-target.sh rejects an unknown --adapter before touching the Keychain", () => {
+    const dir = makeTempDir();
+    for (const args of [
+      ["--adapter", "slack", "n", "https://x.example", "svc"],
+      ["--adapter=bogus", "n", "https://x.example", "svc"],
+      ["--nope", "n", "https://x.example", "svc"],
+      ["--adapter", "claude-routine", "n", "https://x.example"],
+    ]) {
+      const res = spawnSync("bash", [ADD_TARGET_SCRIPT, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, ROUTES_FILE: path.join(dir, "routes.json") },
+        input: "",
+      });
+      expect(res.status).toBe(64);
+    }
+    expect(fs.existsSync(path.join(dir, "routes.json"))).toBe(false);
+  });
+
   it("install-launchagent.sh generates a valid parameterized plist in --dry-run mode", () => {
     const dir = makeTempDir();
     const fakeHome = path.join(dir, "home");

@@ -5,13 +5,40 @@
 #
 # If routes.json does not exist yet, it is initialized cleanly with this target as the default.
 #
-# Usage: scripts/add-target.sh <name> <url> <keychainService>
+# Usage: scripts/add-target.sh [--adapter webhook|claude-routine] <name> <url> <keychainService>
+#   --adapter claude-routine  stores a Claude Code routine token instead of a webhook secret; the
+#                             url is the routine's .../v1/claude_code/routines/<id>/fire endpoint.
+#                             filter/coalesceMs default to "actionable"/20000 (edit routes.json
+#                             to override). Default adapter: webhook (unchanged behaviour).
 # Env:   ROUTES_FILE    (default ~/.config/t3-relay/routes.json)
 #        T3_RELAY_LABEL (default: auto-detected from ~/Library/LaunchAgents or com.t3workflow.t3-relay)
 set -euo pipefail
 
+ADAPTER="webhook"
+while [[ $# -gt 0 && "$1" == --* ]]; do
+  case "$1" in
+    --adapter)
+      [[ $# -ge 2 ]] || { echo "--adapter needs a value" >&2; exit 64; }
+      ADAPTER="$2"
+      shift 2
+      ;;
+    --adapter=*)
+      ADAPTER="${1#--adapter=}"
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 64
+      ;;
+  esac
+done
+if [[ "$ADAPTER" != "webhook" && "$ADAPTER" != "claude-routine" ]]; then
+  echo "Invalid adapter: $ADAPTER (expected webhook or claude-routine)" >&2
+  exit 64
+fi
+
 if [[ $# -ne 3 ]]; then
-  echo "Usage: $0 <name> <url> <keychainService>" >&2
+  echo "Usage: $0 [--adapter webhook|claude-routine] <name> <url> <keychainService>" >&2
   exit 64
 fi
 
@@ -35,7 +62,12 @@ if [[ -z "$SERVICE" ]]; then
 fi
 
 SECRET=""
-read -r -s -p "Webhook secret for target '$NAME' (input hidden): " SECRET
+if [[ "$ADAPTER" == "claude-routine" ]]; then
+  SECRET_LABEL="Claude routine token"
+else
+  SECRET_LABEL="Webhook secret"
+fi
+read -r -s -p "$SECRET_LABEL for target '$NAME' (input hidden): " SECRET
 echo
 if [[ -z "$SECRET" ]]; then
   echo "Empty secret; aborting." >&2
@@ -58,22 +90,31 @@ echo "Stored secret in Keychain service: $SERVICE"
 
 # Initialize routes.json on first run, or upsert the target (atomic replace, mode 600) and validate.
 mkdir -p "$(dirname "$ROUTES_FILE")"
-T3R_NAME="$NAME" T3R_URL="$URL" T3R_SERVICE="$SERVICE" T3R_ROUTES_FILE="$ROUTES_FILE" T3R_REPO="$REPO_DIR" \
+T3R_ADAPTER="$ADAPTER" T3R_NAME="$NAME" T3R_URL="$URL" T3R_SERVICE="$SERVICE" T3R_ROUTES_FILE="$ROUTES_FILE" T3R_REPO="$REPO_DIR" \
   bun -e '
     import * as fs from "node:fs";
     const { parseRoutesFile } = await import(`${process.env.T3R_REPO}/src/routing.ts`);
     const file = process.env.T3R_ROUTES_FILE!;
-    const target = {
+    const target: Record<string, unknown> = {
       name: process.env.T3R_NAME!,
       url: process.env.T3R_URL!,
       keychainService: process.env.T3R_SERVICE!,
     };
+    // Only claude-routine targets carry an adapter field; webhook targets stay byte-identical.
+    if (process.env.T3R_ADAPTER === "claude-routine") target.adapter = "claude-routine";
     const existed = fs.existsSync(file);
     const data = existed
       ? JSON.parse(fs.readFileSync(file, "utf8"))
       : { targets: [], routes: {}, default: [target.name] };
     data.targets = Array.isArray(data.targets) ? data.targets : [];
     const i = data.targets.findIndex((t: { name?: string }) => t && t.name === target.name);
+    if (i !== -1 && target.adapter === "claude-routine") {
+      // Re-running for an existing routine target keeps its filter/coalesce/header overrides.
+      const prev = data.targets[i] ?? {};
+      for (const k of ["filter", "coalesceMs", "anthropicVersion", "anthropicBeta"]) {
+        if (prev[k] !== undefined) target[k] = prev[k];
+      }
+    }
     if (i === -1) data.targets.push(target); else data.targets[i] = target;
     if (!Array.isArray(data.default) || data.default.length === 0) {
       data.default = [target.name];
