@@ -23,6 +23,10 @@ export interface RelayConfig {
   readonly tickIntervalMs: number;
   /** A target is active when it had a forwarded event delivered within this window (ms). */
   readonly tickActiveWindowMs: number;
+  /** Actionable targets: a tagged parent idle this long with no running child is a relay.stall. */
+  readonly stallThresholdMs: number;
+  /** Timeout for read-only T3 thread reads (phase filter / stall check). */
+  readonly threadReadTimeoutMs: number;
   readonly stateFile: string;
   readonly deadLetterFile: string;
   /** Per-project routing file (no secrets). When absent, .env provides one default target. */
@@ -263,6 +267,14 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
         "RELAY_TICK_ACTIVE_WINDOW_HOURS",
         1,
       ) * 3_600_000,
+    stallThresholdMs:
+      readPositiveInt(get("STALL_THRESHOLD_MINUTES"), 10, "STALL_THRESHOLD_MINUTES", 1) * 60_000,
+    threadReadTimeoutMs: readPositiveInt(
+      get("THREAD_READ_TIMEOUT_MS"),
+      5_000,
+      "THREAD_READ_TIMEOUT_MS",
+      250,
+    ),
     stateFile,
     deadLetterFile,
     routesFile,

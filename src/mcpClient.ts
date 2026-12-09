@@ -175,13 +175,17 @@ export class McpEventsClient {
   private async rpcCall(
     method: string,
     params: Record<string, unknown>,
-    options: { readonly eventName?: string; readonly signal?: AbortSignal } = {},
+    options: {
+      readonly eventName?: string;
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+    } = {},
   ): Promise<Record<string, unknown>> {
     const id = this.nextId++;
     const controller = new AbortController();
     const onParentAbort = () => controller.abort();
     options.signal?.addEventListener("abort", onParentAbort, { once: true });
-    const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? this.requestTimeoutMs);
 
     try {
       const response = await this.fetchImpl(this.url, {
@@ -238,6 +242,24 @@ export class McpEventsClient {
       clearTimeout(timeout);
       options.signal?.removeEventListener("abort", onParentAbort);
     }
+  }
+
+  /**
+   * Read-only MCP `tools/call` (used for t3_thread_read / t3_thread_list with the relay's
+   * orchestration:read token). Returns the tool's structured result: `structuredContent` when
+   * present, else the first text content block parsed as JSON. Throws on tool errors.
+   */
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    options: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
+  ): Promise<unknown> {
+    const result = await this.rpcCall(
+      "tools/call",
+      { name, arguments: args },
+      { eventName: name, signal: options.signal, timeoutMs: options.timeoutMs },
+    );
+    return parseToolResult(name, result);
   }
 
   async discover(signal?: AbortSignal): Promise<McpDiscoverResult> {
@@ -518,5 +540,115 @@ function parseSseBlock(block: string, fallbackEventName: string): McpStreamFrame
       };
     default:
       return null;
+  }
+}
+
+function parseToolResult(name: string, result: Record<string, unknown>): unknown {
+  const content = Array.isArray(result.content) ? result.content : [];
+  const firstText = content.find(
+    (c): c is { type: string; text: string } =>
+      !!c && typeof c === "object" && (c as Record<string, unknown>).type === "text" &&
+      typeof (c as Record<string, unknown>).text === "string",
+  )?.text;
+  if (result.isError === true) {
+    throw new McpRpcError(`MCP tool ${name} returned an error: ${(firstText ?? "").slice(0, 200)}`);
+  }
+  if (result.structuredContent && typeof result.structuredContent === "object") {
+    return result.structuredContent;
+  }
+  if (firstText === undefined) {
+    throw new McpRpcError(`MCP tool ${name} returned no content`);
+  }
+  try {
+    return JSON.parse(firstText) as unknown;
+  } catch {
+    throw new McpRpcError(`MCP tool ${name} returned non-JSON content`);
+  }
+}
+
+/** Minimal, safely parsed view of a T3 thread (from t3_thread_list / t3_thread_read). */
+export interface T3ThreadSummary {
+  readonly threadId: string;
+  readonly projectId: string | null;
+  readonly title: string;
+  readonly status: string;
+  readonly parentThreadId: string | null;
+  readonly settled: boolean;
+  readonly archived: boolean;
+  /** ISO timestamp of the thread's last update. */
+  readonly updatedAt: string | null;
+  /** Subagent / background tasks the thread is still waiting on. */
+  readonly pendingBackgroundTasks: number;
+}
+
+export interface T3ThreadRead {
+  readonly thread: T3ThreadSummary;
+  /** Agent (assistant) message texts, newest first. */
+  readonly agentMessages: ReadonlyArray<string>;
+}
+
+/** Read-only thread access used by the phase filter and stall check (injectable for tests). */
+export interface T3ThreadReader {
+  readThread(threadId: string, signal?: AbortSignal): Promise<T3ThreadRead>;
+  listProjectThreads(projectId: string, signal?: AbortSignal): Promise<ReadonlyArray<T3ThreadSummary>>;
+}
+
+function str(rec: Record<string, unknown>, key: string): string | null {
+  const v = rec[key];
+  return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+export function parseThreadSummary(raw: unknown): T3ThreadSummary | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const threadId = str(rec, "threadId");
+  if (!threadId) return null;
+  return {
+    threadId,
+    projectId: str(rec, "projectId"),
+    title: str(rec, "title") ?? "",
+    status: str(rec, "status") ?? "unknown",
+    parentThreadId: str(rec, "parentThreadId"),
+    settled: rec.settled === true,
+    archived: rec.archived === true,
+    updatedAt: str(rec, "updatedAt"),
+    pendingBackgroundTasks: Array.isArray(rec.pendingBackgroundTasks) ? rec.pendingBackgroundTasks.length : 0,
+  };
+}
+
+/** T3ThreadReader over the relay's MCP client (t3_thread_read / t3_thread_list). */
+export class McpThreadReader implements T3ThreadReader {
+  constructor(
+    private readonly client: Pick<McpEventsClient, "callTool">,
+    private readonly timeoutMs = 5_000,
+  ) {}
+
+  async readThread(threadId: string, signal?: AbortSignal): Promise<T3ThreadRead> {
+    const raw = await this.client.callTool(
+      "t3_thread_read",
+      { threadId, view: "messages", limit: 10, maxCharsPerItem: 20_000 },
+      { signal, timeoutMs: this.timeoutMs },
+    );
+    const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const thread = parseThreadSummary(rec.thread);
+    if (!thread) throw new Error("t3_thread_read returned no thread");
+    const items = Array.isArray(rec.items) ? rec.items : [];
+    const agentMessages = items
+      .filter((i): i is Record<string, unknown> => !!i && typeof i === "object")
+      .filter((i) => i.type === "assistant_message" && typeof i.text === "string")
+      .sort((a, b) => (Number(b.position) || 0) - (Number(a.position) || 0))
+      .map((i) => i.text as string);
+    return { thread, agentMessages };
+  }
+
+  async listProjectThreads(projectId: string, signal?: AbortSignal): Promise<ReadonlyArray<T3ThreadSummary>> {
+    const raw = await this.client.callTool(
+      "t3_thread_list",
+      { projectId, includeSubagents: true, settled: false, limit: 50 },
+      { signal, timeoutMs: this.timeoutMs },
+    );
+    const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    if (!Array.isArray(rec.threads)) throw new Error("t3_thread_list returned no threads array");
+    return rec.threads.map(parseThreadSummary).filter((t): t is T3ThreadSummary => t !== null);
   }
 }

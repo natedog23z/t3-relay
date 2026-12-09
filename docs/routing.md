@@ -94,6 +94,8 @@ security find-generic-password -s t3-relay-chief >/dev/null && echo present
 
 ```sh
 ./scripts/add-target.sh <name> https://<webhook-url> <keychainService>
+# Claude Code routine target (adapter "claude-routine", token instead of webhook secret):
+./scripts/add-target.sh --adapter claude-routine <name> https://api.anthropic.com/v1/claude_code/routines/<id>/fire <keychainService>
 # hidden prompt for the secret; stored with `security -i` (never in argv); initializes or upserts routes.json
 ```
 

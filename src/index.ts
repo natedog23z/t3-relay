@@ -4,9 +4,9 @@ import { RotatingLogger, type LogLevel } from "./logger.ts";
 import { McpEventsClient } from "./mcpClient.ts";
 import { DeliveryDispatcher } from "./delivery.ts";
 import { T3Relay } from "./relay.ts";
-import { buildRoutingTable } from "./routing.ts";
+import { buildRoutingTable, targetSettings } from "./routing.ts";
 import { StateStore } from "./state.ts";
-import { WebhookForwarder } from "./webhook.ts";
+import { createTargetForwarder } from "./forwarders.ts";
 
 interface CliArgs {
   dryRun: boolean;
@@ -112,7 +112,7 @@ async function main(): Promise<void> {
   logger.info("delivery targets configured", {
     source: routing.source,
     routesFile: routing.source === "routes.json" ? config.routesFile : undefined,
-    targets: routing.targets.map((t) => t.name),
+    targets: routing.targets.map((t) => ({ name: t.name, ...targetSettings(t) })),
     routedProjects: routing.routes.size,
     defaultTargets: routing.defaultTargets,
   });
@@ -122,16 +122,9 @@ async function main(): Promise<void> {
     maxRetryMs: config.deliveryMaxRetryMs,
     logger,
     persistEnabled: state.persistEnabled,
-    makeForwarder: (target) =>
-      new WebhookForwarder({
-        webhookUrl: target.url,
-        webhookSecret: target.secret,
-        dryRun: config.dryRun,
-        maxRetryMs: config.deliveryMaxRetryMs,
-        requestTimeoutMs: config.deliveryRequestTimeoutMs,
-        logger,
-        targetName: target.name,
-      }),
+    machineName: config.machineName,
+    // Per-target adapter: signed webhook (default) or claude-routine fire.
+    makeForwarder: (target) => createTargetForwarder(target, config, logger),
   });
 
   const relay = new T3Relay({
