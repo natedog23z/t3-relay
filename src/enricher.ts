@@ -65,6 +65,7 @@ export interface T3WorkflowReader {
   listRuns(signal?: AbortSignal): Promise<ReadonlyArray<T3WorkflowRun>>;
   readRun(runId: string, signal?: AbortSignal): Promise<T3WorkflowRead | null>;
   readEnvironments?(signal?: AbortSignal): Promise<T3EnvironmentInfo | null>;
+  detectBoatActivity?(threadId: string, signal?: AbortSignal): Promise<string | boolean>;
 }
 
 function asRec(v: unknown): Record<string, unknown> {
@@ -188,6 +189,30 @@ export class McpWorkflowReader implements T3WorkflowReader {
       localLabel: friendlyLocalMachine(str(plat, "machine"), str(envRec, "label"), this.machineName),
       links,
     };
+  }
+
+  /** Checks recent thread activity for Boat Sandbox tool calls (e.g. `Boat Sandbox Exec` / `bx_*`). */
+  async detectBoatActivity(threadId: string, signal?: AbortSignal): Promise<string | boolean> {
+    try {
+      const raw = await this.client.callTool(
+        "t3_thread_read",
+        { threadId, view: "activity", limit: 20, maxCharsPerItem: 2_000 },
+        { signal, timeoutMs: this.timeoutMs },
+      );
+      const items = Array.isArray(asRec(raw).items) ? (asRec(raw).items as unknown[]) : [];
+      let sawBoatTool = false;
+      for (const item of items) {
+        const rec = asRec(item);
+        const title = str(rec, "title") ?? "";
+        const text = str(rec, "text") ?? "";
+        const m = BOAT_SANDBOX_RE.exec(title) ?? BOAT_SANDBOX_RE.exec(text);
+        if (m) return m[1]!;
+        if (/boat\s*sandbox|t3boat/i.test(title)) sawBoatTool = true;
+      }
+      return sawBoatTool;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -488,11 +513,19 @@ export class EventEnricher {
           } else {
             try {
               const th = await this.threadReader.readThread(step.threadId, signal);
-              model = th.thread.model ?? undefined;
-              provider = th.thread.providerInstanceId ?? undefined;
-              const recentText = th.agentMessages.slice(0, 4).join("\n");
-              const sb = BOAT_SANDBOX_RE.exec(recentText)?.[1];
-              const mentionsBoat = /\bboat(?:\.dev|\s+vm|\s+sandbox)\b/i.test(recentText);
+              model = th.thread.model ?? cached?.model;
+              provider = th.thread.providerInstanceId ?? cached?.provider;
+              const allText = th.agentMessages.join("\n");
+              let sb = cached?.sandboxId ?? BOAT_SANDBOX_RE.exec(allText)?.[1];
+              let mentionsBoat =
+                cached?.mentionsBoat === true ||
+                /\bboat(?:\.dev|\s+vm|\s+sandbox)\b/i.test(allText);
+              // For running steps that haven't mentioned `bx_*` in text yet, check activity for Boat Sandbox tool calls.
+              if (!sb && !mentionsBoat && isRunning && this.workflowReader?.detectBoatActivity) {
+                const boatHit = await this.workflowReader.detectBoatActivity(step.threadId, signal);
+                if (typeof boatHit === "string") sb = boatHit;
+                else if (boatHit === true) mentionsBoat = true;
+              }
               threadHint = sb ?? (mentionsBoat ? "boat.dev" : undefined);
               this.threadMetaCache.set(step.threadId, {
                 model,

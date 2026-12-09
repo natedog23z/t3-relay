@@ -632,7 +632,7 @@ export class McpThreadReader implements T3ThreadReader {
   async readThread(threadId: string, signal?: AbortSignal): Promise<T3ThreadRead> {
     const raw = await this.client.callTool(
       "t3_thread_read",
-      { threadId, view: "messages", limit: 10, maxCharsPerItem: 20_000 },
+      { threadId, view: "messages", limit: 50, maxCharsPerItem: 20_000 },
       { signal, timeoutMs: this.timeoutMs },
     );
     const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
