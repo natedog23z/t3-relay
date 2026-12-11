@@ -94,10 +94,24 @@ security find-generic-password -s t3-relay-chief >/dev/null && echo present
 
 ```sh
 ./scripts/add-target.sh <name> https://<webhook-url> <keychainService>
-# Claude Code routine target (adapter "claude-routine", token instead of webhook secret):
-./scripts/add-target.sh --adapter claude-routine <name> https://api.anthropic.com/v1/claude_code/routines/<id>/fire <keychainService>
+# Claude Code routine target (adapter "claude-routine", token instead of webhook secret).
+# --filter workflow: only workflow transitions + PR wakes, for Claude projects launching run-epic.
+./scripts/add-target.sh --adapter claude-routine --filter workflow <name> https://api.anthropic.com/v1/claude_code/routines/<id>/fire <keychainService>
+# Observability board (e.g. t3-board): --enrich sets "enrich": true (webhook only).
+./scripts/add-target.sh --enrich <name> https://<board-host>/<webhook-path> <keychainService>
 # hidden prompt for the secret; stored with `security -i` (never in argv); initializes or upserts routes.json
 ```
+
+Target options the script can set:
+
+- `--filter none|actionable|workflow` writes `"filter"`. `"workflow"` forwards only workflow
+  transitions (`workflow.needs_input`, `workflow.run_paused`, `workflow.run_ended`), `pr.watch_wake`
+  and `relay.gap`/`relay.stall`/`relay.batch`; thread settles and ticks are dropped.
+- `--enrich` writes `"enrich": true` (webhook targets only; rejected with `--adapter claude-routine`,
+  exit 64). Events are enriched with live T3 workflow/step/model/Boat metadata, and active
+  workflows are synced every 5 s. `--no-enrich` removes the key.
+- Without a flag, re-running for an existing target keeps its current `filter` and `enrich`, so a
+  plain webhook re-run leaves the target unchanged.
 
 Only the machine owner should type or paste secrets. An agent should run the script only when the
 owner is at the prompt (with `LOOK-AWAY`), or ask the owner to run it. Run it again with the same

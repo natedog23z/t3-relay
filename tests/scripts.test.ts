@@ -15,6 +15,43 @@ function makeTempDir(): string {
   return dir;
 }
 
+/**
+ * Runs add-target.sh against a temp routes.json with a stub `security` on PATH (so the real
+ * Keychain is never touched) and a temp HOME (so no real LaunchAgents are inspected).
+ */
+function runAddTarget(dir: string, args: string[], secret = "s3cr3t-value") {
+  const bin = path.join(dir, "bin");
+  const home = path.join(dir, "home");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  const stub = path.join(bin, "security");
+  if (!fs.existsSync(stub)) {
+    fs.writeFileSync(
+      stub,
+      `#!/bin/sh\nif [ "$1" = "-i" ]; then cat > "${path.join(dir, "security-stdin.log")}"; fi\nexit 0\n`,
+      { mode: 0o755 },
+    );
+  }
+  const routesFile = path.join(dir, "routes.json");
+  const res = spawnSync("bash", [ADD_TARGET_SCRIPT, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH ?? ""}`,
+      HOME: home,
+      ROUTES_FILE: routesFile,
+      T3_RELAY_LABEL: "com.example.t3-relay",
+    },
+    input: `${secret}\n`,
+  });
+  return { res, routesFile };
+}
+
+function readTarget(routesFile: string, name: string): Record<string, unknown> {
+  const data = JSON.parse(fs.readFileSync(routesFile, "utf8"));
+  return data.targets.find((t: { name: string }) => t.name === name);
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -46,6 +83,122 @@ describe("shell scripts", () => {
       expect(res.status).toBe(64);
     }
     expect(fs.existsSync(path.join(dir, "routes.json"))).toBe(false);
+  });
+
+  it("add-target.sh rejects bad --filter / --enrich combinations before touching the Keychain", () => {
+    const dir = makeTempDir();
+    for (const args of [
+      ["--filter", "bogus", "n", "https://x.example", "svc"],
+      ["--filter=bogus", "n", "https://x.example", "svc"],
+      ["--filter=", "n", "https://x.example", "svc"],
+      ["--adapter", "claude-routine", "--enrich", "n", "https://x.example", "svc"],
+      ["--enrich", "--adapter=claude-routine", "n", "https://x.example", "svc"],
+      ["--enrich", "--no-enrich", "n", "https://x.example", "svc"],
+    ]) {
+      const { res } = runAddTarget(dir, args);
+      expect(res.status).toBe(64);
+    }
+    expect(fs.existsSync(path.join(dir, "routes.json"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, "security-stdin.log"))).toBe(false);
+  });
+
+  it("add-target.sh --adapter claude-routine --filter workflow writes a valid routine target", async () => {
+    const dir = makeTempDir();
+    const { res, routesFile } = runAddTarget(dir, [
+      "--adapter",
+      "claude-routine",
+      "--filter",
+      "workflow",
+      "claude",
+      "https://api.anthropic.com/v1/claude_code/routines/r1/fire",
+      "t3-relay-claude",
+    ]);
+    expect(res.status).toBe(0);
+    const raw = fs.readFileSync(routesFile, "utf8");
+    expect(raw).toContain(`"adapter": "claude-routine"`);
+    expect(raw).toContain(`"filter": "workflow"`);
+    expect(raw).not.toContain("s3cr3t-value");
+    expect(res.stdout).not.toContain("s3cr3t-value");
+    expect(res.stderr).not.toContain("s3cr3t-value");
+    const { parseRoutesFile } = await import("../src/routing.ts");
+    const parsed = parseRoutesFile(JSON.parse(raw), routesFile);
+    expect(parsed.targets[0]).toMatchObject({ adapter: "claude-routine", filter: "workflow" });
+    expect(parsed.targets[0]?.enrich).toBeUndefined();
+  });
+
+  it("add-target.sh --enrich writes enrich: true on a webhook target", async () => {
+    const dir = makeTempDir();
+    const { res, routesFile } = runAddTarget(dir, ["--enrich", "board", "https://board.example/hook", "t3-relay-board"]);
+    expect(res.status).toBe(0);
+    const raw = fs.readFileSync(routesFile, "utf8");
+    expect(raw).toContain(`"enrich": true`);
+    expect(raw).not.toContain(`"adapter"`);
+    expect(raw).not.toContain("s3cr3t-value");
+    const { parseRoutesFile } = await import("../src/routing.ts");
+    const parsed = parseRoutesFile(JSON.parse(raw), routesFile);
+    expect(parsed.targets[0]).toMatchObject({ name: "board", enrich: true });
+    // The secret reaches `security -i` on stdin only, hex-encoded.
+    const keychainInput = fs.readFileSync(path.join(dir, "security-stdin.log"), "utf8");
+    expect(keychainInput).toContain(`-X ${Buffer.from("s3cr3t-value").toString("hex")}`);
+    expect(keychainInput).not.toContain("s3cr3t-value");
+  });
+
+  it("add-target.sh re-runs preserve filter/enrich unless overridden", () => {
+    const dir = makeTempDir();
+    const url = "https://board.example/hook";
+    let r = runAddTarget(dir, ["--enrich", "--filter=workflow", "board", url, "t3-relay-board"]);
+    expect(r.res.status).toBe(0);
+    const routesFile = r.routesFile;
+    expect(readTarget(routesFile, "board")).toEqual({
+      name: "board",
+      url,
+      keychainService: "t3-relay-board",
+      filter: "workflow",
+      enrich: true,
+    });
+
+    // No flags: everything kept, file byte-identical.
+    const before = fs.readFileSync(routesFile, "utf8");
+    r = runAddTarget(dir, ["board", url, "t3-relay-board"]);
+    expect(r.res.status).toBe(0);
+    expect(fs.readFileSync(routesFile, "utf8")).toBe(before);
+
+    // Override filter only: enrich kept.
+    r = runAddTarget(dir, ["--filter", "none", "board", url, "t3-relay-board"]);
+    expect(r.res.status).toBe(0);
+    expect(readTarget(routesFile, "board")).toMatchObject({ filter: "none", enrich: true });
+
+    // --no-enrich clears enrich, filter kept.
+    r = runAddTarget(dir, ["--no-enrich", "board", url, "t3-relay-board"]);
+    expect(r.res.status).toBe(0);
+    const t = readTarget(routesFile, "board");
+    expect(t.filter).toBe("none");
+    expect("enrich" in t).toBe(false);
+
+    // Routine target keeps its filter on a plain re-run.
+    const fire = "https://api.anthropic.com/v1/claude_code/routines/r1/fire";
+    r = runAddTarget(dir, ["--adapter", "claude-routine", "--filter", "workflow", "claude", fire, "t3-relay-claude"]);
+    expect(r.res.status).toBe(0);
+    r = runAddTarget(dir, ["--adapter", "claude-routine", "claude", fire, "t3-relay-claude"]);
+    expect(r.res.status).toBe(0);
+    expect(readTarget(routesFile, "claude")).toMatchObject({ adapter: "claude-routine", filter: "workflow" });
+  });
+
+  it("add-target.sh leaves a plain webhook target byte-identical to the pre-flag format", () => {
+    const dir = makeTempDir();
+    const { res, routesFile } = runAddTarget(dir, ["chief", "https://chief.example/hook", "t3-relay-chief"]);
+    expect(res.status).toBe(0);
+    expect(fs.readFileSync(routesFile, "utf8")).toBe(
+      JSON.stringify(
+        {
+          targets: [{ name: "chief", url: "https://chief.example/hook", keychainService: "t3-relay-chief" }],
+          routes: {},
+          default: ["chief"],
+        },
+        null,
+        2,
+      ) + "\n",
+    );
   });
 
   it("install-launchagent.sh generates a valid parameterized plist in --dry-run mode", () => {

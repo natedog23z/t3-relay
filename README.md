@@ -184,13 +184,14 @@ unchanged: `adapter` defaults to `"webhook"`, with `filter: "none"` and `coalesc
 | Field | Default (routine / webhook) | Meaning |
 | --- | --- | --- |
 | `adapter` | `"webhook"` | `"claude-routine"` POSTs `{"text": "<IDs-only JSON>"}` to the routine's `/fire` URL. |
-| `filter` | `"actionable"` / `"none"` | `"actionable"` forwards wakes only (below). Webhook targets can opt in too. |
+| `filter` | `"actionable"` / `"none"` | `"actionable"` forwards wakes only (below). `"workflow"` forwards only workflow transitions (`workflow.needs_input`, `workflow.run_paused`, `workflow.run_ended`) plus `pr.watch_wake`, `relay.gap`/`relay.stall`/`relay.batch`, with no thread settles or ticks: ideal for Claude projects that launch `run-epic`. Webhook targets can opt in too. |
 | `coalesceMs` | `20000` / `0` | Per-project group window. 2+ events in one window become one `relay.batch` fire. |
 | `anthropicVersion` | `"2023-06-01"` | `anthropic-version` header (routine targets only). |
 | `anthropicBeta` | `"experimental-cc-routine-2026-04-01"` | `anthropic-beta` header (routine targets only). |
+| `enrich` | `false` | Webhook targets only. `true` enriches each event with live T3 workflow/step/model/Boat metadata and syncs active workflows every 5 s, for boards such as `t3-board`. Rejected on `"claude-routine"`. |
 
 - **Token:** the routine token lives in the Keychain under `keychainService`, like a webhook
-  secret: `./scripts/add-target.sh --adapter claude-routine claude <fire-url> t3-relay-claude`. It is
+  secret: `./scripts/add-target.sh --adapter claude-routine --filter workflow claude <fire-url> t3-relay-claude`. It is
   sent only as `Authorization: Bearer`, and is never logged.
 - **IDs-only payload:** the fire text carries `source`, `machine`, `eventId`, `type`, `timestamp`
   and a `data` subset of ID/enum fields (`projectId`, `threadId`, `parentThreadId`, `outcome`,
@@ -224,7 +225,18 @@ unchanged: `adapter` defaults to `"webhook"`, with `filter: "none"` and `coalesc
 ```sh
 ./scripts/add-target.sh chief https://example.com/webhook t3-relay-chief
 # prompts for the secret (hidden input), stores it in the Keychain, initializes or upserts routes.json
+
+# Claude routine for a project that launches run-epic (workflow transitions + PR wakes only):
+./scripts/add-target.sh --adapter claude-routine --filter workflow claude <fire-url> t3-relay-claude
+
+# Observability board (e.g. t3-board) that wants enriched events and live workflow sync:
+./scripts/add-target.sh --enrich board https://<board-host>/<webhook-path> t3-relay-board
 ```
+
+Flags: `--filter none|actionable|workflow` sets `filter`; `--enrich` sets `enrich: true` (webhook
+only, rejected with `--adapter claude-routine`); `--no-enrich` removes it. Re-running for an
+existing target keeps its `filter` and `enrich` unless a flag overrides them, so a webhook target
+re-run without flags is left unchanged.
 
 On first run, `add-target.sh` creates `~/.config/t3-relay/routes.json` (`chmod 600`) with that
 target as `default`. For additional targets, edit `"routes"` and restart the relay with

@@ -5,16 +5,27 @@
 #
 # If routes.json does not exist yet, it is initialized cleanly with this target as the default.
 #
-# Usage: scripts/add-target.sh [--adapter webhook|claude-routine] <name> <url> <keychainService>
+# Usage: scripts/add-target.sh [--adapter webhook|claude-routine] [--filter none|actionable|workflow]
+#                              [--enrich|--no-enrich] <name> <url> <keychainService>
 #   --adapter claude-routine  stores a Claude Code routine token instead of a webhook secret; the
 #                             url is the routine's .../v1/claude_code/routines/<id>/fire endpoint.
-#                             filter/coalesceMs default to "actionable"/20000 (edit routes.json
-#                             to override). Default adapter: webhook (unchanged behaviour).
+#                             filter/coalesceMs default to "actionable"/20000. Default adapter:
+#                             webhook (unchanged behaviour).
+#   --filter <value>          writes target.filter: "none", "actionable" or "workflow" (workflow
+#                             transitions + PR wakes only; for Claude projects launching run-epic).
+#   --enrich                  webhook only: sets target.enrich = true (live T3 workflow/step/model/
+#                             Boat metadata + 5s active-workflow sync, for boards such as t3-board).
+#   --no-enrich               removes target.enrich.
+#   Re-running for an existing target keeps its filter/enrich (and, for routines, coalesceMs and
+#   header overrides) unless a flag overrides them; with no flags a webhook target is unchanged.
 # Env:   ROUTES_FILE    (default ~/.config/t3-relay/routes.json)
 #        T3_RELAY_LABEL (default: auto-detected from ~/Library/LaunchAgents or com.t3workflow.t3-relay)
 set -euo pipefail
 
+USAGE="Usage: $0 [--adapter webhook|claude-routine] [--filter none|actionable|workflow] [--enrich|--no-enrich] <name> <url> <keychainService>"
 ADAPTER="webhook"
+FILTER=""
+ENRICH=""   # "" = keep existing, "true" = --enrich, "false" = --no-enrich
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --adapter)
@@ -26,8 +37,30 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
       ADAPTER="${1#--adapter=}"
       shift
       ;;
+    --filter)
+      [[ $# -ge 2 ]] || { echo "--filter needs a value (none, actionable or workflow)" >&2; exit 64; }
+      FILTER="$2"
+      [[ -n "$FILTER" ]] || { echo "--filter needs a value (none, actionable or workflow)" >&2; exit 64; }
+      shift 2
+      ;;
+    --filter=*)
+      FILTER="${1#--filter=}"
+      [[ -n "$FILTER" ]] || { echo "--filter needs a value (none, actionable or workflow)" >&2; exit 64; }
+      shift
+      ;;
+    --enrich)
+      [[ "$ENRICH" != "false" ]] || { echo "--enrich and --no-enrich are mutually exclusive" >&2; exit 64; }
+      ENRICH="true"
+      shift
+      ;;
+    --no-enrich)
+      [[ "$ENRICH" != "true" ]] || { echo "--enrich and --no-enrich are mutually exclusive" >&2; exit 64; }
+      ENRICH="false"
+      shift
+      ;;
     *)
       echo "Unknown option: $1" >&2
+      echo "$USAGE" >&2
       exit 64
       ;;
   esac
@@ -36,9 +69,17 @@ if [[ "$ADAPTER" != "webhook" && "$ADAPTER" != "claude-routine" ]]; then
   echo "Invalid adapter: $ADAPTER (expected webhook or claude-routine)" >&2
   exit 64
 fi
+if [[ -n "$FILTER" && "$FILTER" != "none" && "$FILTER" != "actionable" && "$FILTER" != "workflow" ]]; then
+  echo "Invalid filter: $FILTER (expected none, actionable or workflow)" >&2
+  exit 64
+fi
+if [[ "$ENRICH" == "true" && "$ADAPTER" == "claude-routine" ]]; then
+  echo "--enrich is only valid for webhook targets (not --adapter claude-routine)" >&2
+  exit 64
+fi
 
 if [[ $# -ne 3 ]]; then
-  echo "Usage: $0 [--adapter webhook|claude-routine] <name> <url> <keychainService>" >&2
+  echo "$USAGE" >&2
   exit 64
 fi
 
@@ -90,7 +131,7 @@ echo "Stored secret in Keychain service: $SERVICE"
 
 # Initialize routes.json on first run, or upsert the target (atomic replace, mode 600) and validate.
 mkdir -p "$(dirname "$ROUTES_FILE")"
-T3R_ADAPTER="$ADAPTER" T3R_NAME="$NAME" T3R_URL="$URL" T3R_SERVICE="$SERVICE" T3R_ROUTES_FILE="$ROUTES_FILE" T3R_REPO="$REPO_DIR" \
+T3R_ADAPTER="$ADAPTER" T3R_FILTER="$FILTER" T3R_ENRICH="$ENRICH" T3R_NAME="$NAME" T3R_URL="$URL" T3R_SERVICE="$SERVICE" T3R_ROUTES_FILE="$ROUTES_FILE" T3R_REPO="$REPO_DIR" \
   bun -e '
     import * as fs from "node:fs";
     const { parseRoutesFile } = await import(`${process.env.T3R_REPO}/src/routing.ts`);
@@ -108,13 +149,24 @@ T3R_ADAPTER="$ADAPTER" T3R_NAME="$NAME" T3R_URL="$URL" T3R_SERVICE="$SERVICE" T3
       : { targets: [], routes: {}, default: [target.name] };
     data.targets = Array.isArray(data.targets) ? data.targets : [];
     const i = data.targets.findIndex((t: { name?: string }) => t && t.name === target.name);
-    if (i !== -1 && target.adapter === "claude-routine") {
-      // Re-running for an existing routine target keeps its filter/coalesce/header overrides.
-      const prev = data.targets[i] ?? {};
-      for (const k of ["filter", "coalesceMs", "anthropicVersion", "anthropicBeta"]) {
+    const prev = i !== -1 ? (data.targets[i] ?? {}) : {};
+    // Re-running for an existing target keeps its filter (and, for routines, coalesce/header
+    // overrides; for webhooks, enrich) unless a flag overrides it. A webhook target re-run with no
+    // flags therefore stays byte-identical.
+    const filter = process.env.T3R_FILTER || "";
+    if (filter) target.filter = filter;
+    else if (prev.filter !== undefined) target.filter = prev.filter;
+    if (target.adapter === "claude-routine") {
+      for (const k of ["coalesceMs", "anthropicVersion", "anthropicBeta"]) {
         if (prev[k] !== undefined) target[k] = prev[k];
       }
     }
+    const enrich = process.env.T3R_ENRICH || "";
+    if (enrich === "true") target.enrich = true;
+    else if (enrich === "" && target.adapter !== "claude-routine" && prev.enrich !== undefined) {
+      target.enrich = prev.enrich;
+    }
+    // enrich === "false" (--no-enrich): leave the key out.
     if (i === -1) data.targets.push(target); else data.targets[i] = target;
     if (!Array.isArray(data.default) || data.default.length === 0) {
       data.default = [target.name];
