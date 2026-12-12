@@ -19,6 +19,7 @@ const ACTIVE_STEP_STATUSES: ReadonlySet<string> = new Set([
 const RECENT_ENDED_WINDOW_MS = 2 * 60 * 60 * 1000;
 const MAX_RECENT_ENDED = 5;
 const ENV_CACHE_TTL_MS = 60_000;
+const ENV_MISS_COOLDOWN_MS = 3_000;
 
 export type RuntimeLocationKind = "local" | "cloud" | "remote";
 
@@ -65,7 +66,7 @@ export interface T3WorkflowReader {
   listRuns(signal?: AbortSignal): Promise<ReadonlyArray<T3WorkflowRun>>;
   readRun(runId: string, signal?: AbortSignal): Promise<T3WorkflowRead | null>;
   readEnvironments?(signal?: AbortSignal): Promise<T3EnvironmentInfo | null>;
-  detectBoatActivity?(threadId: string, signal?: AbortSignal): Promise<string | boolean>;
+  detectBoatActivity?(threadId: string, signal?: AbortSignal, environmentId?: string): Promise<string | boolean>;
 }
 
 function asRec(v: unknown): Record<string, unknown> {
@@ -192,11 +193,11 @@ export class McpWorkflowReader implements T3WorkflowReader {
   }
 
   /** Checks recent thread activity for Boat Sandbox tool calls (e.g. `Boat Sandbox Exec` / `bx_*`). */
-  async detectBoatActivity(threadId: string, signal?: AbortSignal): Promise<string | boolean> {
+  async detectBoatActivity(threadId: string, signal?: AbortSignal, environmentId?: string): Promise<string | boolean> {
     try {
       const raw = await this.client.callTool(
         "t3_thread_read",
-        { threadId, view: "activity", limit: 20, maxCharsPerItem: 2_000 },
+        { threadId, ...(environmentId ? { environmentId } : {}), view: "activity", limit: 20, maxCharsPerItem: 2_000 },
         { signal, timeoutMs: this.timeoutMs },
       );
       const items = Array.isArray(asRec(raw).items) ? (asRec(raw).items as unknown[]) : [];
@@ -217,10 +218,58 @@ export class McpWorkflowReader implements T3WorkflowReader {
 }
 
 const GITHUB_PR_RE = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d+)/;
+const GITHUB_COMPARE_RE = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/(?!\.{1,2}\/)[\w.-]+\/compare\/([\w.%+:/-]+)(?:\?[\w.+&=-]+)?$/;
 const VERCEL_PREVIEW_RE = /https:\/\/[a-z0-9][a-z0-9-]*\.vercel\.app(?:\/[^\s)"'`<>]*)?/i;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
 const REPO_TAG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BOAT_SANDBOX_RE = /\b(bx_[a-z0-9]{4,24})\b/i;
+const BOAT_HINT_RE = /\bboat(?:\.dev|\s+vm|\s+sandbox)\b/i;
+const BOAT_LABEL_RE = /^(?:box-|boat|bx_)/i;
+
+function resultRecord(result: unknown): Record<string, unknown> {
+  if (typeof result === "string" && result.trimStart().startsWith("{")) {
+    try {
+      return asRec(JSON.parse(result));
+    } catch {
+      // Plain text that starts with a brace.
+    }
+  }
+  return asRec(result);
+}
+
+function publishedCommit(result: Record<string, unknown>): string | undefined {
+  for (const key of ["publishedSha", "publishedLabSha"]) {
+    const sha = str(result, key);
+    if (sha && SHA_RE.test(sha)) return sha;
+  }
+  return undefined;
+}
+
+function githubCompareUrl(value: string | null): string | undefined {
+  if (!value) return undefined;
+  const match = GITHUB_COMPARE_RE.exec(value);
+  if (!match) return undefined;
+  try {
+    // Validate decoded refs too, so encoded traversal cannot escape /compare/.
+    const refs = decodeURIComponent(match[1]!).split(/\.{2,3}/);
+    if (refs.length > 2) return undefined;
+    for (const ref of refs) {
+      if (ref.endsWith(".") || !/^(?:[\w-]+:)?[\w.+/-]+$/.test(ref)) return undefined;
+      if (ref.split("/").some((part) => !part || part.startsWith("."))) return undefined;
+    }
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+function compareUrlFromText(text: string): string | undefined {
+  for (const match of text.matchAll(/(?:^|[\s(<"'\x60\[])(https:\/\/github\.com\/[^\s)"'\x60<>\]]+)/g)) {
+    const url = githubCompareUrl(match[1]!.replace(/[.,;!]$/, ""));
+    if (url) return url;
+  }
+  return undefined;
+}
 
 function firstLine(text: string | null | undefined, max = 240): string | undefined {
   if (!text) return undefined;
@@ -234,21 +283,9 @@ function firstLine(text: string | null | undefined, max = 240): string | undefin
 
 function stepResultSummary(result: unknown): string | undefined {
   if (!result) return undefined;
-  if (typeof result === "string") {
-    const trimmed = result.trim();
-    if (trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        const summary = str(parsed, "summary") ?? str(parsed, "message") ?? str(parsed, "verdict");
-        if (summary) return firstLine(summary);
-      } catch {
-        // fall through to plain text
-      }
-    }
-    return firstLine(trimmed);
-  }
-  const rec = asRec(result);
-  return firstLine(str(rec, "summary") ?? str(rec, "message") ?? str(rec, "verdict"));
+  const rec = resultRecord(result);
+  const summary = str(rec, "summary") ?? str(rec, "message") ?? str(rec, "verdict");
+  return firstLine(summary ?? (typeof result === "string" ? result : null));
 }
 
 function extractSandboxId(step: T3WorkflowStep, threadText?: string): string | undefined {
@@ -275,6 +312,11 @@ interface StepRuntimeMeta {
   readonly sandboxId?: string;
 }
 
+function remoteEnvironmentId(step: T3WorkflowStep, info: T3EnvironmentInfo | null): string | undefined {
+  const id = step.environmentId?.trim();
+  return id && id !== info?.localId ? id : undefined;
+}
+
 function resolveStepWhere(
   step: T3WorkflowStep,
   envInfo: T3EnvironmentInfo | null,
@@ -282,12 +324,11 @@ function resolveStepWhere(
   threadText?: string,
 ): { where: string; whereKind: RuntimeLocationKind; sandboxId?: string } {
   const sandboxId = extractSandboxId(step, threadText);
-  if (step.environmentId && step.environmentId !== envInfo?.localId) {
-    const remoteLabel = envInfo?.links.get(step.environmentId);
-    if (!remoteLabel || /^(?:box-|boat)/i.test(remoteLabel)) {
-      return { where: "boat.dev", whereKind: "cloud", ...(sandboxId ? { sandboxId } : remoteLabel ? { sandboxId: remoteLabel } : {}) };
-    }
-    return { where: remoteLabel, whereKind: "remote" };
+  const remoteId = remoteEnvironmentId(step, envInfo);
+  const remoteLabel = remoteId && envInfo?.links.get(remoteId);
+  if (remoteLabel) {
+    if (!BOAT_LABEL_RE.test(remoteLabel)) return { where: remoteLabel, whereKind: "remote" };
+    return { where: "boat.dev", whereKind: "cloud", sandboxId: sandboxId ?? remoteLabel };
   }
   if (sandboxId) {
     return { where: "boat.dev", whereKind: "cloud", sandboxId };
@@ -296,8 +337,17 @@ function resolveStepWhere(
   if (Array.isArray(sRec.checksRun) && sRec.checksRun.some((c) => typeof c === "string" && /boat\s*vm/i.test(c))) {
     return { where: "boat.dev", whereKind: "cloud" };
   }
-  if (threadText && /\bboat(?:\.dev|\s+vm|\s+sandbox)\b/i.test(threadText)) {
+  if (threadText && BOAT_HINT_RE.test(threadText)) {
     return { where: "boat.dev", whereKind: "cloud" };
+  }
+  if (remoteId) {
+    if (
+      BOAT_LABEL_RE.test(remoteId) || BOAT_LABEL_RE.test(step.name) ||
+      [step.detail, step.said].some((text) => text && BOAT_HINT_RE.test(text))
+    ) {
+      return { where: "boat.dev", whereKind: "cloud" };
+    }
+    return { where: "remote", whereKind: "remote" };
   }
   return { where: envInfo?.localLabel ?? fallbackLocal, whereKind: "local" };
 }
@@ -389,6 +439,10 @@ function extractWorkflowFields(
   let previewUrl = str(resRec, "previewUrl");
   let headSha = str(resRec, "headSha");
   let mergeSha = str(resRec, "mergeSha");
+  const runOutput = resultRecord(run.result);
+  let publishedSha = publishedCommit(runOutput);
+  let compareUrl = githubCompareUrl(str(runOutput, "compareUrl"));
+  let textCompareUrl: string | undefined;
 
   for (let i = steps.length - 1; i >= 0; i--) {
     const s = steps[i]!;
@@ -398,13 +452,17 @@ function extractWorkflowFields(
     if (!previewUrl) previewUrl = str(sRec, "previewUrl");
     if (!headSha) headSha = str(sRec, "headSha");
     if (!mergeSha) mergeSha = str(sRec, "mergeSha");
+    const stepOutput = resultRecord(s.result);
+    publishedSha ??= publishedCommit(stepOutput);
+    compareUrl ??= githubCompareUrl(str(stepOutput, "compareUrl"));
 
-    const blobs = [
-      s.detail,
-      s.said,
-      typeof s.result === "string" ? s.result : s.result ? JSON.stringify(s.result) : null,
-    ].filter((x): x is string => typeof x === "string" && x.length > 0);
-    for (const blob of blobs) {
+    // Exclude structured URLs so text scanning can't salvage a substring of a rejected value.
+    const resultText = "compareUrl" in stepOutput
+      ? JSON.stringify(stepOutput, (key, value) => key === "compareUrl" ? undefined : value)
+      : typeof s.result === "string" ? s.result : JSON.stringify(s.result);
+    for (const blob of [s.detail, s.said, resultText]) {
+      if (!blob) continue;
+      if (!compareUrl) textCompareUrl ??= compareUrlFromText(blob);
       if (!prUrl) {
         const m = GITHUB_PR_RE.exec(blob);
         if (m) {
@@ -424,6 +482,9 @@ function extractWorkflowFields(
   if (previewUrl) out.previewUrl = previewUrl;
   if (headSha && SHA_RE.test(headSha)) out.headSha = headSha;
   if (mergeSha && SHA_RE.test(mergeSha)) out.mergeSha = mergeSha;
+  if (publishedSha) out.publishedSha = publishedSha;
+  compareUrl ??= textCompareUrl;
+  if (compareUrl) out.compareUrl = compareUrl;
 
   return out;
 }
@@ -458,9 +519,11 @@ export class EventEnricher {
   private readonly now: () => number;
   /** runId -> last emitted state signature. */
   private readonly lastSyncedSig = new Map<string, string>();
-  /** threadId -> cached model & boat-sandbox hint (completed threads are cached permanently). */
+  /** Environment and thread ID -> cached model and Boat sandbox hint. */
   private readonly threadMetaCache = new Map<string, CachedThreadMeta>();
   private envCache: { fetchedAt: number; info: T3EnvironmentInfo | null } | null = null;
+  private envRefresh?: Promise<T3EnvironmentInfo | null>;
+  private lastEnvMissRefresh = -Infinity;
 
   constructor(options: EventEnricherOptions) {
     this.workflowReader = options.workflowReader;
@@ -474,18 +537,33 @@ export class EventEnricher {
     return friendlyLocalMachine(this.machineName, null, this.machineName);
   }
 
-  private async getEnvironments(signal?: AbortSignal): Promise<T3EnvironmentInfo | null> {
+  private async getEnvironments(
+    signal?: AbortSignal,
+    steps: readonly T3WorkflowStep[] = [],
+  ): Promise<T3EnvironmentInfo | null> {
     if (!this.workflowReader?.readEnvironments) return null;
+    if (this.envRefresh) return this.envRefresh;
     const nowMs = this.now();
-    if (this.envCache && nowMs - this.envCache.fetchedAt < ENV_CACHE_TTL_MS) {
-      return this.envCache.info;
+    const cached = this.envCache;
+    const hasMiss = (info: T3EnvironmentInfo | null) => steps.some((step) => {
+      const id = remoteEnvironmentId(step, info);
+      return id && !info?.links.has(id);
+    });
+    if (cached && nowMs - cached.fetchedAt < ENV_CACHE_TTL_MS) {
+      if (nowMs - this.lastEnvMissRefresh < ENV_MISS_COOLDOWN_MS || !hasMiss(cached.info)) return cached.info;
+      this.lastEnvMissRefresh = nowMs;
     }
+    // Share a single refresh across simultaneous events and the workflow poller.
+    this.envRefresh = this.workflowReader.readEnvironments(signal)
+      .then((info) => info ?? cached?.info ?? null)
+      .catch(() => cached?.info ?? null);
     try {
-      const info = await this.workflowReader.readEnvironments(signal);
+      const info = await this.envRefresh;
       this.envCache = { fetchedAt: nowMs, info };
+      if (hasMiss(info)) this.lastEnvMissRefresh = nowMs;
       return info;
-    } catch {
-      return this.envCache?.info ?? null;
+    } finally {
+      this.envRefresh = undefined;
     }
   }
 
@@ -505,29 +583,28 @@ export class EventEnricher {
 
         if (step.threadId && this.threadReader) {
           const isRunning = ACTIVE_STEP_STATUSES.has(step.status.toLowerCase());
-          const cached = this.threadMetaCache.get(step.threadId);
-          if (cached && (!isRunning || cached.settled)) {
-            model = cached.model;
-            provider = cached.provider;
-            threadHint = cached.sandboxId ?? (cached.mentionsBoat ? "boat.dev" : undefined);
-          } else {
+          const environmentId = remoteEnvironmentId(step, envInfo);
+          const cacheKey = JSON.stringify([environmentId, step.threadId]);
+          const cached = this.threadMetaCache.get(cacheKey);
+          model = cached?.model;
+          provider = cached?.provider;
+          threadHint = cached?.sandboxId ?? (cached?.mentionsBoat ? "boat.dev" : undefined);
+          if (!cached || !model || !provider || (isRunning && !cached.settled)) {
             try {
-              const th = await this.threadReader.readThread(step.threadId, signal);
+              const th = await this.threadReader.readThread(step.threadId, signal, environmentId);
               model = th.thread.model ?? cached?.model;
               provider = th.thread.providerInstanceId ?? cached?.provider;
               const allText = th.agentMessages.join("\n");
               let sb = cached?.sandboxId ?? BOAT_SANDBOX_RE.exec(allText)?.[1];
-              let mentionsBoat =
-                cached?.mentionsBoat === true ||
-                /\bboat(?:\.dev|\s+vm|\s+sandbox)\b/i.test(allText);
+              let mentionsBoat = cached?.mentionsBoat === true || BOAT_HINT_RE.test(allText);
               // For running steps that haven't mentioned `bx_*` in text yet, check activity for Boat Sandbox tool calls.
               if (!sb && !mentionsBoat && isRunning && this.workflowReader?.detectBoatActivity) {
-                const boatHit = await this.workflowReader.detectBoatActivity(step.threadId, signal);
+                const boatHit = await this.workflowReader.detectBoatActivity(step.threadId, signal, environmentId);
                 if (typeof boatHit === "string") sb = boatHit;
                 else if (boatHit === true) mentionsBoat = true;
               }
               threadHint = sb ?? (mentionsBoat ? "boat.dev" : undefined);
-              this.threadMetaCache.set(step.threadId, {
+              this.threadMetaCache.set(cacheKey, {
                 model,
                 provider,
                 sandboxId: sb,
@@ -540,7 +617,7 @@ export class EventEnricher {
                 if (firstKey) this.threadMetaCache.delete(firstKey);
               }
             } catch {
-              // Fail open: keep step without model if thread read fails.
+              // Retain any prior metadata and retry on the next sync while the VM links.
             }
           }
         }
@@ -565,11 +642,9 @@ export class EventEnricher {
 
     if (workflowRunId && this.workflowReader) {
       try {
-        const [read, envInfo] = await Promise.all([
-          this.workflowReader.readRun(workflowRunId, signal),
-          this.getEnvironments(signal),
-        ]);
+        const read = await this.workflowReader.readRun(workflowRunId, signal);
         if (read) {
+          const envInfo = await this.getEnvironments(signal, read.steps);
           const stepMetas = await this.resolveStepMetas(read.steps, envInfo, signal);
           const extra = extractWorkflowFields(read, stepMetas, envInfo, this.fallbackLocalLabel(), threadId);
           const merged: Record<string, unknown> = { ...data, ...extra };
@@ -633,7 +708,9 @@ export class EventEnricher {
       previewUrl: fields.previewUrl ?? null,
       headSha: fields.headSha ?? null,
       mergeSha: fields.mergeSha ?? null,
-      steps: steps.map((s) => `${s.name}:${s.status}:${s.model ?? ""}:${s.where ?? ""}`),
+      publishedSha: fields.publishedSha ?? null,
+      compareUrl: fields.compareUrl ?? null,
+      steps: steps.map((s) => [s.name, s.status, s.model, s.provider, s.where, s.whereKind, s.sandboxId]),
     });
   }
 
@@ -660,7 +737,6 @@ export class EventEnricher {
       return [];
     }
 
-    const envInfo = await this.getEnvironments(signal);
     const nowMs = this.now();
     const candidates: T3WorkflowRun[] = [];
     let recentEndedCount = 0;
@@ -696,6 +772,7 @@ export class EventEnricher {
         continue;
       }
       if (!read) continue;
+      const envInfo = await this.getEnvironments(signal, read.steps);
       const stepMetas = await this.resolveStepMetas(read.steps, envInfo, signal);
       const fields = extractWorkflowFields(read, stepMetas, envInfo, this.fallbackLocalLabel());
       const sig = this.stateSignature(read, fields);

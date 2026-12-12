@@ -591,7 +591,7 @@ export interface T3ThreadRead {
 
 /** Read-only thread access used by the phase filter and stall check (injectable for tests). */
 export interface T3ThreadReader {
-  readThread(threadId: string, signal?: AbortSignal): Promise<T3ThreadRead>;
+  readThread(threadId: string, signal?: AbortSignal, environmentId?: string): Promise<T3ThreadRead>;
   listProjectThreads(projectId: string, signal?: AbortSignal): Promise<ReadonlyArray<T3ThreadSummary>>;
 }
 
@@ -629,10 +629,10 @@ export class McpThreadReader implements T3ThreadReader {
     private readonly timeoutMs = 5_000,
   ) {}
 
-  async readThread(threadId: string, signal?: AbortSignal): Promise<T3ThreadRead> {
+  async readThread(threadId: string, signal?: AbortSignal, environmentId?: string): Promise<T3ThreadRead> {
     const raw = await this.client.callTool(
       "t3_thread_read",
-      { threadId, view: "messages", limit: 50, maxCharsPerItem: 20_000 },
+      { threadId, ...(environmentId ? { environmentId } : {}), view: "messages", limit: 50, maxCharsPerItem: 20_000 },
       { signal, timeoutMs: this.timeoutMs },
     );
     const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
