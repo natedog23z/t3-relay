@@ -213,7 +213,7 @@ describe("EventEnricher", () => {
   it("rejects invalid published SHAs and malformed or non-GitHub compare URLs in runs and steps", async () => {
     for (const bad of [
       "http://github.com/example/lab/compare/a...b", "https://github.com.evil.test/x/y/compare/a...b",
-      "https://github.com@evil.test/x/y/compare/a...b", "https://github.com/example/lab/pull/4",
+      "https://github.com@example.com/x/y/compare/a...b", "https://github.com/example/lab/pull/4",
       "https://github.com/example/compare/a...b", "https://github.com/example/lab/compare/",
       "https://github.com/example/lab/compare/main...", "https://github.com/example/lab/compare/%2e%2e/issues",
       "https://github.com/example/lab/compare/main...%ZZ", "https://evil.test/?next=" + compareUrl,
