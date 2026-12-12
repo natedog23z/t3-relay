@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { EventEnricher, WORKFLOW_STATE_SYNCED_TYPE, type T3WorkflowRead, type T3WorkflowReader, type T3WorkflowRun } from "../src/enricher.ts";
+import { EventEnricher, McpWorkflowReader, WORKFLOW_STATE_SYNCED_TYPE, type T3WorkflowRead, type T3WorkflowReader, type T3WorkflowRun } from "../src/enricher.ts";
 import { RotatingLogger } from "../src/logger.ts";
+import { McpThreadReader } from "../src/mcpClient.ts";
 import { parseRoutesFile } from "../src/routing.ts";
 import type { OutboundRelayEvent } from "../src/webhook.ts";
 
@@ -134,6 +135,223 @@ describe("EventEnricher", () => {
       outcome: "merged",
       mergeSha: "3a08ce1f34b3602bd3dfce5ebd9bc4ec3c10bb46",
     });
+  });
+
+  const swarm = { ...activeRun, workflow: "swarm", detail: null };
+  const compareUrl = "https://github.com/example/lab/compare/main...swarm/feature";
+  const publishedSha = "0123456789abcdef0123456789abcdef01234567";
+  const raw: OutboundRelayEvent = {
+    source: "t3-relay", machine: "mac-mini", type: "thread.run_settled",
+    eventId: "evt_swarm", timestamp: activeRun.updatedAt!, data: { workflowRunId: swarm.runId },
+  };
+
+  async function swarmFields(result: unknown, steps: T3WorkflowRead["steps"] = []) {
+    const run = { ...swarm, result };
+    const enricher = new EventEnricher({
+      workflowReader: makeReader([run], { [run.runId]: { run, steps } }),
+      logger: quietLogger(), machineName: "mac-mini",
+    });
+    return (await enricher.enrich(raw)).data as Record<string, unknown>;
+  }
+
+  it("preserves run-epic SHAs and text link extraction alongside publication data", async () => {
+    const run = { ...activeRun, result: { mergeSha: "123abcd" } };
+    const prUrl = "https://github.com/example/lab/pull/14";
+    const previewUrl = "https://lab-preview.vercel.app";
+    const detail = { run, steps: [
+      { name: "build", status: "completed", result: { headSha: "abcdef0" } },
+      { name: "report", status: "completed", result: JSON.stringify({
+        prUrl: "unverified", previewUrl: "unverified", summary: prUrl + " " + previewUrl, publishedSha, compareUrl,
+      }) },
+    ] };
+    const enricher = new EventEnricher({
+      workflowReader: makeReader([run], { [run.runId]: detail }),
+      logger: quietLogger(), machineName: "mac-mini",
+    });
+    expect((await enricher.enrich(raw)).data).toMatchObject({
+      headSha: "abcdef0", mergeSha: "123abcd", prUrl, prNumber: 14, previewUrl, publishedSha, compareUrl,
+    });
+  });
+
+  it("syncs publish-only changes, including sync-upstream's publishedLabSha", async () => {
+    const run = { ...swarm, workflow: "sync-upstream", result: { publishedLabSha: publishedSha, compareUrl } };
+    const enricher = new EventEnricher({
+      workflowReader: makeReader([run], { [run.runId]: { run, steps: [] } }),
+      logger: quietLogger(), machineName: "mac-mini",
+    });
+    const poll = () => enricher.pollWorkflowChanges(() => null);
+    expect((await poll())[0]!.data).toMatchObject({ publishedSha, compareUrl });
+    run.result.publishedLabSha = "abcdef0";
+    expect((await poll())[0]!.data).toMatchObject({ publishedSha: "abcdef0" });
+    run.result.compareUrl = "https://github.com/example/lab/compare/abcdef0...fedcba9?expand=1";
+    expect((await poll())[0]!.data).toMatchObject({ compareUrl: run.result.compareUrl });
+    expect(await poll()).toEqual([]);
+  });
+
+  it("prefers valid run fields, then structured step outputs, then step text", async () => {
+    const step = { name: "publish", status: "completed" };
+    const alt = "https://github.com/example/lab/compare/base...feature%2Ftest";
+    const steps = [
+      { ...step, result: { publishedLabSha: "abcdef0", compareUrl: alt } },
+      { ...step, name: "report", said: "Compare " + compareUrl },
+    ];
+    expect(await swarmFields({ publishedSha, compareUrl }, steps)).toMatchObject({ publishedSha, compareUrl });
+    expect(await swarmFields({ publishedSha: "invalid", compareUrl: "bad" }, steps))
+      .toMatchObject({ publishedSha: "abcdef0", compareUrl: alt });
+    expect(await swarmFields(null, [{ ...step, result: JSON.stringify({ publishedSha, compareUrl }) }]))
+      .toMatchObject({ publishedSha, compareUrl });
+    for (const blob of [
+      { said: "[Compare](" + compareUrl + ")" },
+      { detail: "Changes at " + compareUrl + "." },
+      { result: { summary: "See " + compareUrl } },
+      { result: "Published " + compareUrl },
+    ]) {
+      expect((await swarmFields(null, [{ ...step, ...blob }])).compareUrl).toBe(compareUrl);
+    }
+  });
+
+  it("rejects invalid published SHAs and malformed or non-GitHub compare URLs in runs and steps", async () => {
+    for (const bad of [
+      "http://github.com/example/lab/compare/a...b", "https://github.com.evil.test/x/y/compare/a...b",
+      "https://github.com@evil.test/x/y/compare/a...b", "https://github.com/example/lab/pull/4",
+      "https://github.com/example/compare/a...b", "https://github.com/example/lab/compare/",
+      "https://github.com/example/lab/compare/main...", "https://github.com/example/lab/compare/%2e%2e/issues",
+      "https://github.com/example/lab/compare/main...%ZZ", "https://evil.test/?next=" + compareUrl,
+      compareUrl + " trailing junk", "prefix " + compareUrl, compareUrl + "\\..\\issues",
+    ]) {
+      const result = { publishedLabSha: "g123456", publishedSha: "a".repeat(41), compareUrl: bad };
+      const fields = await swarmFields(result, [{ name: "publish", status: "completed", result }]);
+      expect(fields).not.toHaveProperty("publishedSha");
+      expect(fields).not.toHaveProperty("compareUrl");
+    }
+    const fields = await swarmFields(null, [{
+      name: "publish", status: "completed", result: { publishedSha: "123456" },
+      detail: "See https://evil.test/?next=" + compareUrl + " or https://github.com/a/b/compare/../issues",
+    }]);
+    expect(fields).not.toHaveProperty("publishedSha");
+    expect(fields).not.toHaveProperty("compareUrl");
+  });
+
+  it("routes both remote MCP views to Boat and keeps local reads unscoped", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const client = {
+      async callTool(name: string, args: Record<string, unknown>) {
+        if (name === "t3_workflow") return { run: swarm, steps: [
+          { name: "plan", status: "running", kind: "agent", environmentId: "home", threadId: "t1" },
+          { name: "work/character-picker/a1", status: "running", kind: "agent", environmentId: "vm", threadId: "t2" },
+        ] };
+        if (name === "t3_environment_read") return { environmentId: "home", platform: { machine: "mac-mini" } };
+        if (name === "t3_environment_links") return { links: [{ environmentId: "vm", label: "box-worker" }] };
+        if (name !== "t3_thread_read") throw new Error("Unexpected tool");
+        calls.push(args);
+        if (args.view === "activity") return { items: [] };
+        return { thread: {
+          threadId: args.threadId, model: args.environmentId ? "Claude Sonnet 5.5" : "local-model",
+          providerInstanceId: args.environmentId ? "claudeAgent" : "codex",
+        } };
+      },
+    };
+    const enricher = new EventEnricher({
+      workflowReader: new McpWorkflowReader(client), threadReader: new McpThreadReader(client),
+      logger: quietLogger(), machineName: "mac-mini",
+    });
+    const data = (await enricher.enrich(raw)).data;
+    const boat = { model: "Claude Sonnet 5.5", provider: "claudeAgent", where: "boat.dev", whereKind: "cloud" };
+    expect(data).toMatchObject({ ...boat, steps: [
+      expect.objectContaining({ where: "Mac mini", model: "local-model" }),
+      expect.objectContaining({ ...boat, name: "work/character-picker/a1" }),
+    ] });
+    expect(calls).toHaveLength(4);
+    for (const view of ["messages", "activity"]) {
+      expect(calls).toContainEqual(expect.objectContaining({ view, threadId: "t2", environmentId: "vm" }));
+      expect(calls.find((c) => c.view === view && c.threadId === "t1")).not.toHaveProperty("environmentId");
+    }
+  });
+
+  it("isolates completed threads by environment and retries missing metadata after linking", async () => {
+    const step = { name: "work", kind: "agent", status: "completed", threadId: "same", environmentId: "home" };
+    const calls: unknown[] = [];
+    const enricher = new EventEnricher({
+      workflowReader: {
+        ...makeReader([swarm], { [swarm.runId]: { run: swarm, steps: [step] } }),
+        async readEnvironments() {
+          return { localId: "home", localLabel: "Mac mini", links: new Map([["vm", "box-node"]]) };
+        },
+      },
+      threadReader: new McpThreadReader({
+        async callTool(_name, args) {
+          calls.push(args.environmentId);
+          if (calls.length === 2) throw new Error("still linking");
+          if (calls.length === 3) return { thread: { threadId: "same" } };
+          return { thread: { threadId: "same", model: args.environmentId ?? "local", providerInstanceId: "provider" } };
+        },
+      }),
+      logger: quietLogger(), machineName: "mac-mini",
+    });
+    const read = async () => (await enricher.enrich(raw)).data;
+    expect(await read()).toMatchObject({ model: "local" });
+    step.environmentId = "vm";
+    expect(await read()).not.toHaveProperty("model");
+    expect(await read()).not.toHaveProperty("model");
+    expect(await read()).toMatchObject({ model: "vm" });
+    expect(await read()).toMatchObject({ model: "vm" });
+    expect(calls).toEqual([undefined, "vm", "vm", "vm"]);
+  });
+
+  it("refreshes warm links immediately and bounds repeated misses across polling and event delivery", async () => {
+    let now = 0;
+    let reads = 0;
+    const step = { name: "work/worker/a1", kind: "agent", status: "running", environmentId: "home" };
+    const links = new Map<string, string>();
+    const enricher = new EventEnricher({
+      workflowReader: {
+        ...makeReader([swarm], { [swarm.runId]: { run: swarm, steps: [step] } }),
+        async readEnvironments() {
+          reads++;
+          if (reads === 3) throw new Error("links unavailable");
+          return { localId: "home", localLabel: "Mac mini", links: new Map(links) };
+        },
+      },
+      logger: quietLogger(), machineName: "mac-mini", now: () => now,
+    });
+    const poll = async () => (await enricher.pollWorkflowChanges(() => null))[0]?.data;
+    expect(await poll()).toMatchObject({ where: "Mac mini" });
+    expect(reads).toBe(1);
+    links.set("vm", "box-new");
+    step.environmentId = "vm";
+    now += 100;
+    const boat = { where: "boat.dev", whereKind: "cloud", sandboxId: "box-new" };
+    expect(await poll()).toMatchObject({ ...boat, steps: [expect.objectContaining(boat)] });
+    expect(reads).toBe(2);
+
+    step.environmentId = "parked";
+    now += 3100;
+    const remote = { where: "remote", whereKind: "remote" };
+    const read = async () => (await enricher.enrich(raw)).data;
+    const results = await Promise.all([read(), read(), read()]);
+    for (const data of results) expect(data).toMatchObject({ ...remote, steps: [expect.objectContaining(remote)] });
+    expect(reads).toBe(3);
+    now += 2000;
+    expect(await poll()).toBeUndefined();
+    expect(reads).toBe(3);
+    links.set("parked", "box-back");
+    now += 1100;
+    expect(await read()).toMatchObject({ where: "boat.dev", sandboxId: "box-back" });
+    expect(reads).toBe(4);
+  });
+
+  it("keeps unlinked workers remote, using Boat hints even without an environment reader", async () => {
+    const step = { name: "work/x/a1", kind: "agent", status: "running", environmentId: "unknown" };
+    const fields = await swarmFields(null, [
+      { ...step, name: "work/y/a1", result: { sandboxId: "bx_abc123" } },
+      { ...step, name: "work/z/a1", detail: "Using Boat VM" },
+      step,
+    ]);
+    expect(fields).toMatchObject({ where: "remote", whereKind: "remote", steps: [
+      expect.objectContaining({ where: "boat.dev", whereKind: "cloud", sandboxId: "bx_abc123" }),
+      expect.objectContaining({ where: "boat.dev", whereKind: "cloud" }),
+      expect.objectContaining({ where: "remote", whereKind: "remote" }),
+    ] });
   });
 
   it("attaches per-step model and local vs boat.dev cloud VM runtime location", async () => {
