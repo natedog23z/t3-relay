@@ -352,6 +352,29 @@ function resolveStepWhere(
   return { where: envInfo?.localLabel ?? fallbackLocal, whereKind: "local" };
 }
 
+// Only transmit counts and a verdict. Worker notes, evidence and the original goal stay local.
+function swarmProgress({ run, steps }: T3WorkflowRead): Record<string, unknown> {
+  if (run.workflow !== "run-swarm") return {};
+  const result = resultRecord(run.result);
+  const marker = steps.map((s) => /^snapshot\/stage-(\d+)-of-(\d+)\/goals-(\d+)$/.exec(s.name))
+    .filter((m) => m !== null).sort((a, b) => Number(b[1]) - Number(a[1]))[0];
+  if (!marker && !("stagesCompleted" in result)) return {};
+  const rows = Array.isArray(result.criteriaResults) ? result.criteriaResults.map(asRec) : [];
+  const total = Number(marker?.[3] ?? rows.length);
+  const stage = Number(marker?.[1] ?? result.stagesCompleted);
+  const stages = Number(marker?.[2] ?? result.stagesCompleted);
+  const passed = rows.filter((r) => r.status === "pass" && str(r, "id") && str(r, "action") && str(r, "observed") && str(r, "evidence"));
+  const progress = { goalStage: stage, goalStages: stages, criteriaTotal: total, criteriaPassed: passed.length };
+  if (run.status !== "completed") return progress;
+  const verified = result.outcome === "landed" && result.qaPassed === true &&
+    typeof result.publishedSha === "string" && /^[a-f0-9]{40}$/.test(result.publishedSha) &&
+    result.qaSha === result.publishedSha && result.candidateSha === result.publishedSha &&
+    total > 0 && rows.length === total && passed.length === total && new Set(rows.map((r) => r.id)).size === total &&
+    stage === stages && result.stagesCompleted === stages &&
+    [result.bouncedSlices, result.deferredWork, result.uncoveredCriteria].every((a) => Array.isArray(a) && a.length === 0);
+  return { ...progress, goalVerified: verified };
+}
+
 function extractWorkflowFields(
   read: T3WorkflowRead,
   stepMetas: ReadonlyMap<string, StepRuntimeMeta>,
@@ -360,11 +383,12 @@ function extractWorkflowFields(
   matchedThreadId?: string | null,
 ): Record<string, unknown> {
   const { run, steps } = read;
-  const resRec = asRec(run.result);
+  const resRec = resultRecord(run.result);
   const out: Record<string, unknown> = {
     workflowRunId: run.runId,
     workflow: run.workflow,
     workflowStatus: run.status,
+    ...swarmProgress(read),
   };
   if (run.title) out.title = run.title;
   if (run.startedAt) out.startedAt = run.startedAt;
@@ -708,6 +732,8 @@ export class EventEnricher {
       previewUrl: fields.previewUrl ?? null,
       headSha: fields.headSha ?? null,
       mergeSha: fields.mergeSha ?? null,
+      goalVerified: fields.goalVerified,
+      criteriaPassed: fields.criteriaPassed,
       publishedSha: fields.publishedSha ?? null,
       compareUrl: fields.compareUrl ?? null,
       steps: steps.map((s) => [s.name, s.status, s.model, s.provider, s.where, s.whereKind, s.sandboxId]),
