@@ -5,32 +5,11 @@ import * as path from "node:path";
 export interface PersistedState {
   version: 1;
   cursors: Record<string, string | null>;
-  /**
-   * Ingest dedup ring: eventIds already accepted into every target's durable delivery queue
-   * (before per-project routing existed this meant "delivered to the single webhook").
-   */
+  /** Event IDs already accepted into all selected delivery queues. */
   recentEventIds: Array<{ id: string; at: number }>;
   /** threadId -> last known projectId, used to route events whose data.projectId is null. */
   threadProjects?: Record<string, string>;
-  /**
-   * target name -> last successful delivery of a forwarded (non-relay.*) event, plus the
-   * projectIds seen in those deliveries. Drives relay.tick; persisted so the window survives a
-   * restart.
-   */
-  targetActivity?: Record<string, PersistedTargetActivity>;
   updatedAt: string;
-}
-
-export interface PersistedTargetActivity {
-  /** Epoch ms of the last successful delivery of a forwarded event to this target. */
-  lastDeliveredAt: number;
-  /** projectId -> epoch ms it was last seen in a successful delivery to this target. */
-  projects: Record<string, number>;
-}
-
-export interface TargetActivity {
-  readonly lastDeliveredAt: number;
-  readonly projects: ReadonlyMap<string, number>;
 }
 
 export interface DeadLetterRecord {
@@ -44,7 +23,6 @@ export interface DeadLetterRecord {
 
 const MAX_RECENT_EVENT_IDS = 5_000;
 const MAX_THREAD_PROJECTS = 5_000;
-const MAX_PROJECTS_PER_TARGET = 500;
 
 /** Atomically replaces `file` with `content` (tmp file + rename), mode 0600. */
 export function writeFileAtomic(file: string, content: string): void {
@@ -66,8 +44,7 @@ export function appendDeadLetterFile(file: string, record: DeadLetterRecord): vo
 /**
  * Crash-safe state store persisted atomically to disk.
  * Tracks per-event-type MCP cursors, a bounded set of recently ingested eventIds (so
- * deduplication survives restarts), the threadId -> projectId routing cache and per-target
- * relay.tick activity (last forwarded-event delivery and projectIds seen).
+ * deduplication survives restarts), the threadId -> projectId routing cache.
  * Per-target delivery state lives in TargetQueue files (see delivery.ts).
  */
 export class StateStore {
@@ -79,7 +56,6 @@ export class StateStore {
   private recentSet = new Set<string>();
   private inFlight = new Set<string>();
   private threadProjects = new Map<string, string>();
-  private targetActivity = new Map<string, { lastDeliveredAt: number; projects: Map<string, number> }>();
 
   constructor(options: {
     readonly stateFile: string;
@@ -124,18 +100,6 @@ export class StateStore {
     if (parsed.threadProjects && typeof parsed.threadProjects === "object") {
       for (const [threadId, projectId] of Object.entries(parsed.threadProjects)) {
         if (typeof projectId === "string") this.threadProjects.set(threadId, projectId);
-      }
-    }
-    if (parsed.targetActivity && typeof parsed.targetActivity === "object") {
-      for (const [target, entry] of Object.entries(parsed.targetActivity)) {
-        if (!entry || typeof entry.lastDeliveredAt !== "number") continue;
-        const projects = new Map<string, number>();
-        if (entry.projects && typeof entry.projects === "object") {
-          for (const [projectId, at] of Object.entries(entry.projects)) {
-            if (typeof at === "number") projects.set(projectId, at);
-          }
-        }
-        this.targetActivity.set(target, { lastDeliveredAt: entry.lastDeliveredAt, projects });
       }
     }
   }
@@ -218,55 +182,6 @@ export class StateStore {
     }
   }
 
-  /**
-   * Records a successful delivery of a forwarded event to `target` at `at` (epoch ms), with the
-   * event's projectId when known. Persisted immediately so the relay.tick window survives a
-   * restart. Callers must not record relay.* events or failed deliveries.
-   */
-  recordTargetActivity(target: string, projectId: string | null, at: number): void {
-    let entry = this.targetActivity.get(target);
-    if (!entry) {
-      entry = { lastDeliveredAt: at, projects: new Map() };
-      this.targetActivity.set(target, entry);
-    }
-    entry.lastDeliveredAt = Math.max(entry.lastDeliveredAt, at);
-    if (projectId) {
-      entry.projects.delete(projectId);
-      entry.projects.set(projectId, at);
-      while (entry.projects.size > MAX_PROJECTS_PER_TARGET) {
-        const oldest = entry.projects.keys().next().value;
-        if (oldest === undefined) break;
-        entry.projects.delete(oldest);
-      }
-    }
-    this.save();
-  }
-
-  getTargetActivity(target: string): TargetActivity | null {
-    const entry = this.targetActivity.get(target);
-    if (!entry) return null;
-    return { lastDeliveredAt: entry.lastDeliveredAt, projects: new Map(entry.projects) };
-  }
-
-  /** Drops activity older than `cutoff` (epoch ms). Saves only when something changed. */
-  pruneTargetActivity(cutoff: number): void {
-    let changed = false;
-    for (const [target, entry] of this.targetActivity) {
-      if (entry.lastDeliveredAt < cutoff) {
-        this.targetActivity.delete(target);
-        changed = true;
-        continue;
-      }
-      for (const [projectId, at] of entry.projects) {
-        if (at < cutoff) {
-          entry.projects.delete(projectId);
-          changed = true;
-        }
-      }
-    }
-    if (changed) this.save();
-  }
-
   appendDeadLetter(record: DeadLetterRecord): void {
     if (!this.persistEnabled) return;
     appendDeadLetterFile(this.deadLetterFile, record);
@@ -288,12 +203,6 @@ export class StateStore {
       cursors: this.cursors,
       recentEventIds: this.recentOrder,
       threadProjects: Object.fromEntries(this.threadProjects),
-      targetActivity: Object.fromEntries(
-        Array.from(this.targetActivity, ([target, entry]) => [
-          target,
-          { lastDeliveredAt: entry.lastDeliveredAt, projects: Object.fromEntries(entry.projects) },
-        ]),
-      ),
       updatedAt: new Date().toISOString(),
     };
     writeFileAtomic(this.stateFile, `${JSON.stringify(payload, null, 2)}\n`);

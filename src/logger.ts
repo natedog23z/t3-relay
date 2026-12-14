@@ -23,7 +23,6 @@ const REDACTED_KEYS = new Set([
   "token",
   "secret",
   "t3_mcp_token",
-  "grokbot_webhook_secret",
   "webhookSecret",
   "t3McpToken",
 ]);
@@ -40,7 +39,7 @@ function sanitize(value: unknown): unknown {
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = REDACTED_KEYS.has(k.toLowerCase()) || REDACTED_KEYS.has(k) ? "[REDACTED]" : sanitize(v);
+    out[k] = k.toLowerCase().endsWith("_secret") || REDACTED_KEYS.has(k.toLowerCase()) || REDACTED_KEYS.has(k) ? "[REDACTED]" : sanitize(v);
   }
   return out;
 }

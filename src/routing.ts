@@ -5,16 +5,13 @@ import type { RelayConfig } from "./config.ts";
 import type { StateStore } from "./state.ts";
 import type { OutboundRelayEvent } from "./webhook.ts";
 
-/** Name of the implicit single target used when routes.json is absent (legacy .env mode). */
-export const LEGACY_TARGET_NAME = "jake";
-
 const TARGET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 export type TargetAdapter = "webhook" | "claude-routine";
-export type TargetFilter = "none" | "actionable" | "workflow";
+export type TargetFilter = "none" | "workflow";
 
 export const TARGET_ADAPTERS: ReadonlyArray<TargetAdapter> = ["webhook", "claude-routine"];
-export const TARGET_FILTERS: ReadonlyArray<TargetFilter> = ["none", "actionable", "workflow"];
+export const TARGET_FILTERS: ReadonlyArray<TargetFilter> = ["none", "workflow"];
 export const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 export const DEFAULT_ANTHROPIC_BETA = "experimental-cc-routine-2026-04-01";
 /** Default group/coalesce window for claude-routine targets (ms). */
@@ -24,9 +21,9 @@ export interface TargetDefinition {
   readonly name: string;
   readonly url: string;
   readonly keychainService: string;
-  /** Delivery adapter. Default "webhook" (signed Grok Bot POST). */
+  /** Delivery adapter. Default "webhook" (signed POST). */
   readonly adapter?: TargetAdapter;
-  /** Event filter. Default "actionable" for claude-routine, "none" for webhook. */
+  /** Event filter. Default "workflow" for claude-routine, "none" for webhook. */
   readonly filter?: TargetFilter;
   /** Per-project group window (ms). Default 20000 for claude-routine, 0 for webhook. */
   readonly coalesceMs?: number;
@@ -55,7 +52,7 @@ export interface ResolvedTarget {
   readonly url: string | undefined;
   readonly secret: string | undefined;
   readonly deadLetterFile: string;
-  /** Omitted = "webhook" (legacy .env target and older call sites). */
+  /** Omitted = "webhook". */
   readonly adapter?: TargetAdapter;
   /** Omitted = default for the adapter (see targetSettings). */
   readonly filter?: TargetFilter;
@@ -76,7 +73,6 @@ export interface TargetSettings {
 
 /**
  * Effective adapter/filter/coalesce settings for a target, applying the adapter defaults.
- * A target without any of the new fields behaves exactly like a pre-Phase-1 webhook target.
  */
 export function targetSettings(
   t: Pick<ResolvedTarget, "adapter" | "filter" | "coalesceMs" | "anthropicVersion" | "anthropicBeta" | "enrich">,
@@ -85,7 +81,7 @@ export function targetSettings(
   const routine = adapter === "claude-routine";
   return {
     adapter,
-    filter: t.filter ?? (routine ? "actionable" : "none"),
+    filter: t.filter ?? (routine ? "workflow" : "none"),
     coalesceMs: t.coalesceMs ?? (routine ? DEFAULT_ROUTINE_COALESCE_MS : 0),
     anthropicVersion: t.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION,
     anthropicBeta: t.anthropicBeta ?? DEFAULT_ANTHROPIC_BETA,
@@ -94,7 +90,6 @@ export function targetSettings(
 }
 
 export interface RoutingTable {
-  readonly source: "routes.json" | "env";
   readonly targets: ReadonlyArray<ResolvedTarget>;
   readonly routes: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly defaultTargets: ReadonlyArray<string>;
@@ -129,7 +124,7 @@ export function parseRoutesFile(raw: unknown, file = "routes.json"): RoutesFile 
   const names = new Set<string>();
   for (const [i, t] of obj.targets.entries()) {
     if (!t || typeof t !== "object") fail(file, `targets[${i}] must be an object`);
-    const { name, url, keychainService, adapter, filter, coalesceMs, anthropicVersion, anthropicBeta, enrich } =
+    const { name, url, keychainService, adapter, filter: rawFilter, coalesceMs, anthropicVersion, anthropicBeta, enrich } =
       t as Record<string, unknown>;
     if (typeof name !== "string" || !TARGET_NAME_RE.test(name)) {
       fail(file, `targets[${i}].name must match ${TARGET_NAME_RE}`);
@@ -152,6 +147,8 @@ export function parseRoutesFile(raw: unknown, file = "routes.json"): RoutesFile 
     if (adapter !== undefined && !TARGET_ADAPTERS.includes(adapter as TargetAdapter)) {
       fail(file, `targets[${i}].adapter must be one of ${TARGET_ADAPTERS.join(", ")}`);
     }
+    // Older routes files used this name for routine targets.
+    const filter = rawFilter === "actionable" ? "workflow" : rawFilter;
     if (filter !== undefined && !TARGET_FILTERS.includes(filter as TargetFilter)) {
       fail(file, `targets[${i}].filter must be one of ${TARGET_FILTERS.join(", ")}`);
     }
@@ -210,8 +207,10 @@ export function parseRoutesFile(raw: unknown, file = "routes.json"): RoutesFile 
   return { targets, routes, default: defaults };
 }
 
-export function loadRoutesFile(file: string): RoutesFile | null {
-  if (!fs.existsSync(file)) return null;
+export function loadRoutesFile(file: string): RoutesFile {
+  if (!fs.existsSync(file)) {
+    throw new Error(`Missing routes.json at ${file}. Run scripts/add-target.sh to create it (see docs/routing.md).`);
+  }
   const text = fs.readFileSync(file, "utf8");
   let raw: unknown;
   try {
@@ -243,34 +242,11 @@ export function defaultDeadLetterFileFor(config: RelayConfig, targetName: string
   return path.join(path.dirname(config.deadLetterFile), `dead-letter.${targetName}.ndjson`);
 }
 
-/**
- * Builds the routing table. With routes.json present every target's secret is fetched from the
- * Keychain at startup (fatal if missing, outside dry-run). Without it, the relay behaves exactly
- * as before: one default target named "jake" from GROKBOT_WEBHOOK_URL / GROKBOT_WEBHOOK_SECRET.
- */
 export function buildRoutingTable(
   config: RelayConfig,
-  options: { readonly secretResolver?: SecretResolver; readonly routes?: RoutesFile | null } = {},
+  options: { readonly secretResolver?: SecretResolver; readonly routes?: RoutesFile } = {},
 ): RoutingTable {
-  const routesFile =
-    options.routes !== undefined ? options.routes : loadRoutesFile(config.routesFile);
-
-  if (!routesFile) {
-    return {
-      source: "env",
-      targets: [
-        {
-          name: LEGACY_TARGET_NAME,
-          url: config.webhookUrl,
-          secret: config.webhookSecret,
-          deadLetterFile: config.deadLetterFile,
-        },
-      ],
-      routes: new Map(),
-      defaultTargets: [LEGACY_TARGET_NAME],
-    };
-  }
-
+  const routesFile = options.routes ?? loadRoutesFile(config.routesFile);
   const resolveSecret = options.secretResolver ?? keychainSecretResolver;
   const targets: ResolvedTarget[] = [];
   const missing: string[] = [];
@@ -299,7 +275,6 @@ export function buildRoutingTable(
   }
 
   return {
-    source: "routes.json",
     targets,
     routes: new Map(Object.entries(routesFile.routes)),
     defaultTargets: [...routesFile.default],
@@ -318,6 +293,22 @@ function stringField(data: unknown, key: string): string | null {
   if (!data || typeof data !== "object") return null;
   const v = (data as Record<string, unknown>)[key];
   return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+const WORKFLOW_FORWARD_TYPES = new Set([
+  "relay.gap",
+  "relay.batch",
+  "workflow.needs_input",
+  "workflow.run_paused",
+  "workflow.run_ended",
+  "pr.watch_wake",
+]);
+
+export function shouldForwardWorkflow(event: OutboundRelayEvent): boolean {
+  if (!WORKFLOW_FORWARD_TYPES.has(event.type)) return false;
+  return !(event.type === "workflow.run_ended" &&
+    stringField(event.data, "workflow") === "save-queue" &&
+    stringField(event.data, "outcome") === "completed");
 }
 
 /**

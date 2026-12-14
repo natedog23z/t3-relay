@@ -56,7 +56,7 @@ function parseArgs(argv: ReadonlyArray<string>): CliArgs {
 }
 
 function printHelp(): void {
-  process.stdout.write(`t3-relay — Forward T3 Code MCP Events (SEP-3415) to a Grok Bot webhook
+  process.stdout.write(`t3-relay — Forward T3 Code MCP Events (SEP-3415) to webhooks and Claude routines
 
 Usage:
   bun run src/index.ts [options]
@@ -87,6 +87,7 @@ async function main(): Promise<void> {
     persistStateInDryRun: !cli.noState,
   });
 
+  const routing = buildRoutingTable(config);
   const minLevel: LogLevel = cli.debug ? "debug" : "info";
   const logger = new RotatingLogger({
     logFile: config.logFile,
@@ -107,11 +108,8 @@ async function main(): Promise<void> {
     token: config.t3McpToken,
   });
 
-  // Secrets are read from the Keychain here (routes.json mode) and never logged.
-  const routing = buildRoutingTable(config);
   logger.info("delivery targets configured", {
-    source: routing.source,
-    routesFile: routing.source === "routes.json" ? config.routesFile : undefined,
+    routesFile: config.routesFile,
     targets: routing.targets.map((t) => ({ name: t.name, ...targetSettings(t) })),
     routedProjects: routing.routes.size,
     defaultTargets: routing.defaultTargets,

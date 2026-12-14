@@ -10,7 +10,6 @@ import { McpEventsClient } from "../src/mcpClient.ts";
 import { T3Relay } from "../src/relay.ts";
 import {
   buildRoutingTable,
-  LEGACY_TARGET_NAME,
   parseRoutesFile,
   Router,
   type RoutesFile,
@@ -69,7 +68,6 @@ const ROUTES: RoutesFile = {
 
 function tableFor(routes: RoutesFile): RoutingTable {
   return {
-    source: "routes.json",
     targets: routes.targets.map((t) => ({
       name: t.name,
       url: t.url,
@@ -204,41 +202,26 @@ describe("routes.json loading", () => {
     ...extra,
   });
 
-  it("without routes.json behaves as before: one default target 'jake' from .env", () => {
+  it("requires routes.json even in dry-run and explains how to create it", () => {
     const dir = makeTempDir();
-    const config = loadConfig({
-      envFile: emptyEnvFile(dir),
-      env: baseEnv(dir, {
-        GROKBOT_WEBHOOK_URL: "https://grok.example/hook",
-        GROKBOT_WEBHOOK_SECRET: "env-secret",
-      }),
-    });
-    expect(config.hasRoutesFile).toBe(false);
-    const table = buildRoutingTable(config, {
-      secretResolver: () => {
-        throw new Error("Keychain must not be consulted in legacy mode");
-      },
-    });
-    expect(table.source).toBe("env");
-    expect(table.defaultTargets).toEqual([LEGACY_TARGET_NAME]);
-    expect(table.targets).toEqual([
-      {
-        name: LEGACY_TARGET_NAME,
-        url: "https://grok.example/hook",
-        secret: "env-secret",
-        deadLetterFile: config.deadLetterFile,
-      },
-    ]);
-
-    // And .env is still required in that mode.
-    expect(() => loadConfig({ envFile: emptyEnvFile(dir), env: baseEnv(dir) })).toThrow(/GROKBOT_WEBHOOK_URL is required/);
+    for (const dryRun of [false, true]) {
+      const config = loadConfig({ envFile: emptyEnvFile(dir), env: baseEnv(dir), dryRun });
+      expect(() => buildRoutingTable(config)).toThrow(/Missing routes.json.*add-target.sh/);
+    }
   });
 
-  it("with routes.json, reads secrets from the Keychain resolver and does not need .env webhook vars", () => {
+  it("normalizes the deprecated actionable filter for existing routine targets", () => {
+    const routes = parseRoutesFile({
+      targets: [{ ...ROUTES.targets[0], adapter: "claude-routine", filter: "actionable" }],
+      default: ["chief"],
+    });
+    expect(routes.targets[0]?.filter).toBe("workflow");
+  });
+
+  it("reads target secrets from the Keychain resolver", () => {
     const dir = makeTempDir();
     fs.writeFileSync(path.join(dir, "routes.json"), JSON.stringify(ROUTES));
     const config = loadConfig({ envFile: emptyEnvFile(dir), env: baseEnv(dir) });
-    expect(config.hasRoutesFile).toBe(true);
 
     const asked: string[] = [];
     const table = buildRoutingTable(config, {
@@ -248,7 +231,6 @@ describe("routes.json loading", () => {
       },
     });
     expect(asked).toEqual(["t3-relay-chief", "t3-relay-app"]);
-    expect(table.source).toBe("routes.json");
     expect(table.targets.map((t) => [t.name, t.secret, path.basename(t.deadLetterFile)])).toEqual([
       ["chief", "secret-for-t3-relay-chief", "dead-letter.chief.ndjson"],
       ["app", "secret-for-t3-relay-app", "dead-letter.app.ndjson"],

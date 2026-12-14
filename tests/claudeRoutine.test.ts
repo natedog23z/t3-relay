@@ -42,7 +42,7 @@ function evt(type: string, data: unknown, eventId = `evt_${Math.random().toStrin
 
 // ---------------------------------------------------------------------------------------------
 describe("routes.json adapter / filter / coalesce schema", () => {
-  const base = { name: "chief", url: "https://grok.example/hook", keychainService: "t3-relay-chief" };
+  const base = { name: "chief", url: "https://board.example/hook", keychainService: "t3-relay-chief" };
   const routine = { name: "claude", url: ROUTINE_URL, keychainService: "t3-relay-claude", adapter: "claude-routine" };
 
   it("keeps existing webhook targets unchanged (no new keys) with webhook defaults", () => {
@@ -57,12 +57,12 @@ describe("routes.json adapter / filter / coalesce schema", () => {
     });
   });
 
-  it("defaults claude-routine targets to filter actionable, 20s coalesce and the pinned headers", () => {
+  it("defaults claude-routine targets to filter workflow, 20s coalesce and the pinned headers", () => {
     const parsed = parseRoutesFile({ targets: [base, routine], default: ["chief"] });
     const s = targetSettings(parsed.targets[1]!);
     expect(s).toEqual({
       adapter: "claude-routine",
-      filter: "actionable",
+      filter: "workflow",
       coalesceMs: 20_000,
       anthropicVersion: "2023-06-01",
       anthropicBeta: "experimental-cc-routine-2026-04-01",
@@ -72,12 +72,12 @@ describe("routes.json adapter / filter / coalesce schema", () => {
   it("honours explicit overrides on either adapter", () => {
     const parsed = parseRoutesFile({
       targets: [
-        { ...base, filter: "actionable", coalesceMs: 5_000 },
+        { ...base, filter: "workflow", coalesceMs: 5_000 },
         { ...routine, filter: "none", coalesceMs: 0, anthropicVersion: "2024-01-01", anthropicBeta: "beta-x" },
       ],
       default: ["chief"],
     });
-    expect(targetSettings(parsed.targets[0]!)).toMatchObject({ adapter: "webhook", filter: "actionable", coalesceMs: 5_000 });
+    expect(targetSettings(parsed.targets[0]!)).toMatchObject({ adapter: "webhook", filter: "workflow", coalesceMs: 5_000 });
     expect(targetSettings(parsed.targets[1]!)).toEqual({
       adapter: "claude-routine",
       filter: "none",
@@ -130,7 +130,7 @@ describe("routes.json adapter / filter / coalesce schema", () => {
     const claude = table.targets.find((t) => t.name === "claude")!;
     expect(claude.secret).toBe("tok-t3-relay-claude");
     expect(claude.adapter).toBe("claude-routine");
-    expect(claude.filter).toBe("actionable");
+    expect(claude.filter).toBe("workflow");
     expect(claude.coalesceMs).toBe(20_000);
     const chief = table.targets.find((t) => t.name === "chief")!;
     expect([chief.adapter, chief.filter, chief.coalesceMs]).toEqual(["webhook", "none", 0]);
@@ -201,7 +201,6 @@ describe("IDs-only sanitizer", () => {
         prUrl: "https://github.com/acme/app/pull/42",
         headSha: "0123456789abcdef0123456789abcdef01234567",
         phase: "ready-to-merge",
-        lastActivityAt: "2026-12-09T11:00:00.000Z",
         affectedEventTypes: ["thread.run_settled"],
       },
     });

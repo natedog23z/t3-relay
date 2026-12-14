@@ -9,11 +9,9 @@ import {
   type McpEventTypeDescriptor,
   type T3ThreadReader,
 } from "./mcpClient.ts";
-import { RELAY_BATCH_TYPE } from "./claudeRoutine.ts";
-import { DeliveryDispatcher, type EventForwarder } from "./delivery.ts";
+import type { DeliveryDispatcher } from "./delivery.ts";
 import { EventEnricher, McpWorkflowReader, type T3WorkflowReader } from "./enricher.ts";
-import { PhaseFilter } from "./phaseFilter.ts";
-import { LEGACY_TARGET_NAME, Router, targetSettings, type RoutingTable } from "./routing.ts";
+import { Router, shouldForwardWorkflow, targetSettings, type RoutingTable } from "./routing.ts";
 import type { StateStore } from "./state.ts";
 import type { OutboundRelayEvent } from "./webhook.ts";
 
@@ -26,9 +24,8 @@ interface GapDetail {
 /**
  * Subscription arguments for one event type. Subagent (child thread) events are included,
  * except for the types in `parentOnlyTypes`: for those, only top-level threads are delivered.
- * Default is `thread.run_settled` (see PARENT_ONLY_EVENT_TYPES in config.ts), so routine
- * "child finished" turns (builders, QA, the parent going to sleep for a child) don't wake the bot,
- * while a child's `thread.needs_input` still does.
+ * By default only thread.run_settled excludes children. Child thread.needs_input events
+ * remain available to unfiltered targets.
  */
 export function buildSubscriptionArguments(
   descriptor: McpEventTypeDescriptor,
@@ -68,61 +65,13 @@ export interface RelayDependencies {
   readonly state: StateStore;
   readonly logger: RotatingLogger;
   /** Multi-target delivery (per-project routing). */
-  readonly dispatcher?: DeliveryDispatcher;
-  readonly routing?: RoutingTable;
-  /** Legacy single-target mode: wrapped into a one-target dispatcher named "jake". */
-  readonly forwarder?: EventForwarder;
-  /** Clock (epoch ms) for relay.tick activity and windows. Defaults to Date.now; tests fake it. */
-  readonly now?: () => number;
-  /**
-   * Read-only T3 thread access for `filter: "actionable"` targets (phase filter + stall check).
-   * Defaults to t3_thread_read / t3_thread_list over `client`.
-   */
+  readonly dispatcher: DeliveryDispatcher;
+  readonly routing: RoutingTable;
   readonly threadReader?: T3ThreadReader;
   /** Read-only T3 workflow access for `enrich: true` targets (injectable for tests). */
   readonly workflowReader?: T3WorkflowReader;
   /** Interval (ms) for polling active workflows for `enrich: true` targets. Default 5000. */
   readonly workflowSyncIntervalMs?: number;
-}
-
-/** Synthetic heartbeat sent directly to each active target (never fanned out by the Router). */
-export const RELAY_TICK_TYPE = "relay.tick";
-
-function stringField(data: unknown, key: string): string | null {
-  if (!data || typeof data !== "object") return null;
-  const v = (data as Record<string, unknown>)[key];
-  return typeof v === "string" && v.length > 0 ? v : null;
-}
-
-/** Wraps a single forwarder as the legacy one-target ("jake") routing setup. */
-export function singleTargetSetup(
-  config: RelayConfig,
-  state: StateStore,
-  forwarder: EventForwarder,
-  logger: RotatingLogger,
-): { routing: RoutingTable; dispatcher: DeliveryDispatcher } {
-  const routing: RoutingTable = {
-    source: "env",
-    targets: [
-      {
-        name: LEGACY_TARGET_NAME,
-        url: config.webhookUrl,
-        secret: undefined,
-        deadLetterFile: config.deadLetterFile,
-      },
-    ],
-    routes: new Map(),
-    defaultTargets: [LEGACY_TARGET_NAME],
-  };
-  const dispatcher = new DeliveryDispatcher(routing.targets, {
-    stateDir: state.stateDir,
-    maxRetryMs: config.deliveryMaxRetryMs,
-    logger,
-    persistEnabled: state.persistEnabled,
-    machineName: config.machineName,
-    makeForwarder: () => forwarder,
-  });
-  return { routing, dispatcher };
 }
 
 export class T3Relay {
@@ -138,43 +87,24 @@ export class T3Relay {
   private discoveryLoopPromise: Promise<void> | null = null;
   private pendingGaps: GapDetail[] = [];
   private gapFlushTimer: ReturnType<typeof setTimeout> | null = null;
-  private tickTimer: ReturnType<typeof setInterval> | null = null;
   private workflowSyncTimer: ReturnType<typeof setInterval> | null = null;
   private workflowSyncStartupTimer: ReturnType<typeof setTimeout> | null = null;
   private workflowSyncPromise: Promise<unknown> | null = null;
   private readonly workflowSyncIntervalMs: number;
-  private readonly now: () => number;
   private started = false;
-  /** Targets with filter "actionable" (phase-filtered; stall checks instead of blind ticks). */
-  private readonly actionableTargets: ReadonlySet<string>;
-  /** Targets with filter "workflow" (only workflow transitions + PR wakes; no thread settles or ticks). */
   private readonly workflowTargets: ReadonlySet<string>;
   /** Targets with enrich: true (observability boards receiving workflow/thread metadata & live step sync). */
   private readonly enrichedTargets: ReadonlySet<string>;
-  readonly phaseFilter: PhaseFilter;
   readonly enricher: EventEnricher;
-  private stallCheckPromise: Promise<unknown> | null = null;
 
   constructor(deps: RelayDependencies) {
     this.config = deps.config;
     this.client = deps.client;
     this.state = deps.state;
     this.logger = deps.logger;
-    let routing: RoutingTable;
-    if (deps.dispatcher && deps.routing) {
-      this.dispatcher = deps.dispatcher;
-      routing = deps.routing;
-    } else if (deps.forwarder) {
-      const setup = singleTargetSetup(deps.config, deps.state, deps.forwarder, deps.logger);
-      this.dispatcher = setup.dispatcher;
-      routing = setup.routing;
-    } else {
-      throw new Error("T3Relay requires either dispatcher+routing or forwarder");
-    }
+    const { routing } = deps;
+    this.dispatcher = deps.dispatcher;
     this.router = new Router(routing, deps.state);
-    this.actionableTargets = new Set(
-      routing.targets.filter((t) => targetSettings(t).filter === "actionable").map((t) => t.name),
-    );
     this.workflowTargets = new Set(
       routing.targets.filter((t) => targetSettings(t).filter === "workflow").map((t) => t.name),
     );
@@ -182,15 +112,7 @@ export class T3Relay {
       routing.targets.filter((t) => targetSettings(t).enrich).map((t) => t.name),
     );
     this.workflowSyncIntervalMs = deps.workflowSyncIntervalMs ?? 5_000;
-    this.now = deps.now ?? Date.now;
     const threadReader = deps.threadReader ?? new McpThreadReader(deps.client, deps.config.threadReadTimeoutMs);
-    this.phaseFilter = new PhaseFilter({
-      reader: threadReader,
-      logger: deps.logger,
-      stallThresholdMs: deps.config.stallThresholdMs,
-      machineName: deps.config.machineName,
-      now: this.now,
-    });
     this.enricher = new EventEnricher({
       workflowReader:
         deps.workflowReader ??
@@ -198,45 +120,7 @@ export class T3Relay {
       threadReader,
       logger: deps.logger,
       machineName: deps.config.machineName,
-      now: this.now,
     });
-    // Activity for relay.tick: only successful deliveries of forwarded T3 events count. relay.*
-    // events (relay.tick itself, relay.gap) never do, and failed/dead-lettered deliveries never
-    // reach this listener.
-    this.dispatcher.onDelivered((target, event) => {
-      if (event.type === RELAY_BATCH_TYPE) {
-        // A coalesced batch counts as delivery of each forwarded T3 event inside it.
-        const members = (event.data as { events?: unknown } | null)?.events;
-        for (const member of Array.isArray(members) ? (members as OutboundRelayEvent[]) : []) {
-          if (!member || typeof member.type !== "string" || member.type.startsWith("relay.")) continue;
-          this.state.recordTargetActivity(target, this.projectIdOf(member.data), this.now());
-        }
-        return;
-      }
-      if (event.type.startsWith("relay.")) return;
-      this.state.recordTargetActivity(target, this.projectIdOf(event.data), this.now());
-    });
-  }
-
-  /** True while the relay.tick interval timer is armed (diagnostics/tests). */
-  get tickTimerActive(): boolean {
-    return this.tickTimer !== null;
-  }
-
-  /** Project of a delivered event without touching the routing cache's recency. */
-  private projectIdOf(data: unknown): string | null {
-    const direct = stringField(data, "projectId");
-    if (direct) return direct;
-    const threadId = stringField(data, "threadId");
-    const parentThreadId = stringField(data, "parentThreadId");
-    const workflowRunId = stringField(data, "workflowRunId");
-    const parentWorkflowRunId = stringField(data, "parentWorkflowRunId");
-    return (
-      (threadId ? this.state.getThreadProject(threadId) : null) ??
-      (parentThreadId ? this.state.getThreadProject(parentThreadId) : null) ??
-      (workflowRunId ? this.state.getThreadProject(`wf:${workflowRunId}`) : null) ??
-      (parentWorkflowRunId ? this.state.getThreadProject(`wf:${parentWorkflowRunId}`) : null)
-    );
   }
 
   get activeEventTypes(): ReadonlyArray<string> {
@@ -257,9 +141,6 @@ export class T3Relay {
       targets: this.dispatcher.targetNames,
     });
     this.dispatcher.start();
-    if (this.config.tickIntervalMs > 0) {
-      this.tickTimer = setInterval(() => this.tick(), this.config.tickIntervalMs);
-    }
     if (this.enrichedTargets.size > 0 && this.workflowSyncIntervalMs > 0) {
       this.workflowSyncStartupTimer = setTimeout(() => {
         this.workflowSyncStartupTimer = null;
@@ -279,10 +160,6 @@ export class T3Relay {
       clearTimeout(this.gapFlushTimer);
       this.gapFlushTimer = null;
     }
-    if (this.tickTimer) {
-      clearInterval(this.tickTimer);
-      this.tickTimer = null;
-    }
     if (this.workflowSyncStartupTimer) {
       clearTimeout(this.workflowSyncStartupTimer);
       this.workflowSyncStartupTimer = null;
@@ -296,7 +173,6 @@ export class T3Relay {
       worker.controller.abort();
     }
     const allPromises: Array<Promise<unknown>> = [
-      this.stallCheckPromise ?? Promise.resolve(),
       this.workflowSyncPromise ?? Promise.resolve(),
       this.discoveryLoopPromise ?? Promise.resolve(),
       ...Array.from(this.workers.values()).map((w) => w.promise),
@@ -655,61 +531,17 @@ export class T3Relay {
 
     try {
       const decision = this.router.route(outbound);
-      const plain = decision.targets.filter(
-        (t) =>
-          !this.actionableTargets.has(t) &&
-          !this.workflowTargets.has(t) &&
-          !this.enrichedTargets.has(t),
+      const targets = decision.targets.filter(
+        (name) => !this.workflowTargets.has(name) || shouldForwardWorkflow(outbound),
       );
-      const enriched = decision.targets.filter(
-        (t) =>
-          this.enrichedTargets.has(t) &&
-          !this.actionableTargets.has(t) &&
-          !this.workflowTargets.has(t),
-      );
-      const actionable = decision.targets.filter((t) => this.actionableTargets.has(t));
-      const workflowOnly = decision.targets.filter((t) => this.workflowTargets.has(t));
+      const plain = targets.filter((name) => !this.enrichedTargets.has(name));
+      const enriched = targets.filter((name) => this.enrichedTargets.has(name));
       const dispatchOptions = { groupKey: decision.projectId };
       const accepted = this.dispatcher.dispatch(outbound, plain, dispatchOptions);
 
       if (enriched.length > 0) {
         const enrichedEvent = await this.enricher.enrich(outbound, signal);
         accepted.push(...this.dispatcher.dispatch(enrichedEvent, enriched, dispatchOptions));
-      }
-
-      if (actionable.length > 0) {
-        // Actionable targets "see" the project even when the event is filtered out, so the
-        // stall check covers projects whose every run so far ended at an intermediate phase.
-        if (!outbound.type.startsWith("relay.")) {
-          for (const t of actionable) this.state.recordTargetActivity(t, decision.projectId, this.now());
-        }
-        const verdict = await this.phaseFilter.evaluate(outbound, signal, "actionable");
-        if (verdict.forward) {
-          accepted.push(...this.dispatcher.dispatch(verdict.event, actionable, dispatchOptions));
-        } else {
-          this.logger.info("event filtered for actionable targets", {
-            eventId: outbound.eventId,
-            type: outbound.type,
-            projectId: decision.projectId,
-            targets: actionable,
-            reason: verdict.reason,
-          });
-        }
-      }
-
-      if (workflowOnly.length > 0) {
-        const verdict = await this.phaseFilter.evaluate(outbound, signal, "workflow");
-        if (verdict.forward) {
-          accepted.push(...this.dispatcher.dispatch(verdict.event, workflowOnly, dispatchOptions));
-        } else {
-          this.logger.info("event filtered for workflow targets", {
-            eventId: outbound.eventId,
-            type: outbound.type,
-            projectId: decision.projectId,
-            targets: workflowOnly,
-            reason: verdict.reason,
-          });
-        }
       }
 
       this.logger.debug("event routed", {
@@ -728,121 +560,6 @@ export class T3Relay {
 
     this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
     return true;
-  }
-
-  /**
-   * Queues one relay.tick on each active target: a target with at least one successful delivery
-   * of a forwarded (non-relay.*) event within the active window. Idle targets get nothing. Ticks
-   * are addressed to each target directly through its durable queue (same envelope, signing and
-   * headers as any event); they bypass the Router, so they never fan out like relay.gap.
-   * Runs every RELAY_TICK_INTERVAL_MINUTES; returns the targets a tick was queued for.
-   */
-  tick(): string[] {
-    if (this.stopController.signal.aborted) return [];
-    const nowMs = this.now();
-    const windowMs = this.config.tickActiveWindowMs;
-    const cutoff = nowMs - windowMs;
-    this.state.pruneTargetActivity(cutoff);
-
-    const queued: string[] = [];
-    const stallTargets: Array<{ target: string; projectIds: string[] }> = [];
-    for (const target of this.dispatcher.targetNames) {
-      const activity = this.state.getTargetActivity(target);
-      if (!activity || activity.lastDeliveredAt < cutoff) continue;
-
-      if (this.workflowTargets.has(target)) {
-        // Workflow-only targets receive workflow.run_paused / workflow.run_ended directly: no blind ticks.
-        continue;
-      }
-
-      if (this.actionableTargets.has(target)) {
-        // No blind heartbeat for actionable targets: a local stall check runs instead.
-        const projectIds = Array.from(activity.projects)
-          .filter(([, at]) => at >= cutoff)
-          .map(([projectId]) => projectId)
-          .sort();
-        if (projectIds.length > 0) stallTargets.push({ target, projectIds });
-        continue;
-      }
-
-      const projectIds = Array.from(activity.projects)
-        .filter(([, at]) => at >= cutoff)
-        .map(([projectId]) => projectId)
-        .sort();
-      const timestamp = new Date(nowMs).toISOString();
-      const tickEvent: OutboundRelayEvent = {
-        source: "t3-relay",
-        machine: this.config.machineName,
-        eventId: `tick_${nowMs}_${target}_${crypto.randomBytes(4).toString("hex")}`,
-        type: RELAY_TICK_TYPE,
-        timestamp,
-        data: {
-          target,
-          projectIds,
-          lastActivityAt: new Date(activity.lastDeliveredAt).toISOString(),
-          activeWindowHours: windowMs / 3_600_000,
-          intervalMinutes: this.config.tickIntervalMs / 60_000,
-        },
-      };
-      try {
-        if (this.dispatcher.dispatch(tickEvent, [target]).length > 0) queued.push(target);
-      } catch (err) {
-        this.logger.error("relay.tick could not be queued", {
-          target,
-          eventId: tickEvent.eventId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-    this.logger.info("relay.tick", { queuedTargets: queued, stallCheckTargets: stallTargets.map((s) => s.target) });
-    if (stallTargets.length > 0 && !this.stallCheckPromise) {
-      const run = this.runStallCheck(stallTargets)
-        .catch((err) => {
-          this.logger.warn("stall check failed", { error: err instanceof Error ? err.message : String(err) });
-          return [];
-        })
-        .finally(() => {
-          if (this.stallCheckPromise === run) this.stallCheckPromise = null;
-        });
-      this.stallCheckPromise = run;
-    }
-    return queued;
-  }
-
-  /** Resolves when the stall check started by the last tick() (if any) finishes. */
-  async waitForStallCheck(): Promise<void> {
-    await this.stallCheckPromise;
-  }
-
-  /**
-   * Stall check for actionable targets: reads each active project once, then queues any new
-   * IDs-only relay.stall event to each target watching that project. Read errors skip quietly.
-   * Returns the eventIds queued.
-   */
-  async runStallCheck(
-    targets: ReadonlyArray<{ readonly target: string; readonly projectIds: ReadonlyArray<string> }>,
-  ): Promise<string[]> {
-    const queued: string[] = [];
-    for (const { target, projectIds } of targets) {
-      for (const projectId of projectIds) {
-        if (this.stopController.signal.aborted) return queued;
-        const stalls = await this.phaseFilter.findStalls(target, projectId, this.stopController.signal);
-        for (const stall of stalls) {
-          try {
-            if (this.dispatcher.dispatch(stall, [target], { groupKey: projectId }).length > 0) {
-              queued.push(stall.eventId);
-            }
-          } catch (err) {
-            this.logger.error("relay.stall could not be queued", {
-              target,
-              eventId: stall.eventId,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
-      }
-    }
-    return queued;
   }
 
   private recordTruncationGap(

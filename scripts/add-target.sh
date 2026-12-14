@@ -5,13 +5,13 @@
 #
 # If routes.json does not exist yet, it is initialized cleanly with this target as the default.
 #
-# Usage: scripts/add-target.sh [--adapter webhook|claude-routine] [--filter none|actionable|workflow]
+# Usage: scripts/add-target.sh [--adapter webhook|claude-routine] [--filter none|workflow]
 #                              [--enrich|--no-enrich] <name> <url> <keychainService>
 #   --adapter claude-routine  stores a Claude Code routine token instead of a webhook secret; the
 #                             url is the routine's .../v1/claude_code/routines/<id>/fire endpoint.
-#                             filter/coalesceMs default to "actionable"/20000. Default adapter:
+#                             filter/coalesceMs default to "workflow"/20000. Default adapter:
 #                             webhook (unchanged behaviour).
-#   --filter <value>          writes target.filter: "none", "actionable" or "workflow" (workflow
+#   --filter <value>          writes target.filter: "none" or "workflow" (workflow
 #                             transitions + PR wakes only; for Claude projects launching run-epic).
 #   --enrich                  webhook only: sets target.enrich = true (live T3 workflow/step/model/
 #                             Boat metadata + 5s active-workflow sync, for boards such as t3-board).
@@ -22,7 +22,7 @@
 #        T3_RELAY_LABEL (default: auto-detected from ~/Library/LaunchAgents or com.t3workflow.t3-relay)
 set -euo pipefail
 
-USAGE="Usage: $0 [--adapter webhook|claude-routine] [--filter none|actionable|workflow] [--enrich|--no-enrich] <name> <url> <keychainService>"
+USAGE="Usage: $0 [--adapter webhook|claude-routine] [--filter none|workflow] [--enrich|--no-enrich] <name> <url> <keychainService>"
 ADAPTER="webhook"
 FILTER=""
 ENRICH=""   # "" = keep existing, "true" = --enrich, "false" = --no-enrich
@@ -38,14 +38,14 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
       shift
       ;;
     --filter)
-      [[ $# -ge 2 ]] || { echo "--filter needs a value (none, actionable or workflow)" >&2; exit 64; }
+      [[ $# -ge 2 ]] || { echo "--filter needs a value (none or workflow)" >&2; exit 64; }
       FILTER="$2"
-      [[ -n "$FILTER" ]] || { echo "--filter needs a value (none, actionable or workflow)" >&2; exit 64; }
+      [[ -n "$FILTER" ]] || { echo "--filter needs a value (none or workflow)" >&2; exit 64; }
       shift 2
       ;;
     --filter=*)
       FILTER="${1#--filter=}"
-      [[ -n "$FILTER" ]] || { echo "--filter needs a value (none, actionable or workflow)" >&2; exit 64; }
+      [[ -n "$FILTER" ]] || { echo "--filter needs a value (none or workflow)" >&2; exit 64; }
       shift
       ;;
     --enrich)
@@ -69,8 +69,8 @@ if [[ "$ADAPTER" != "webhook" && "$ADAPTER" != "claude-routine" ]]; then
   echo "Invalid adapter: $ADAPTER (expected webhook or claude-routine)" >&2
   exit 64
 fi
-if [[ -n "$FILTER" && "$FILTER" != "none" && "$FILTER" != "actionable" && "$FILTER" != "workflow" ]]; then
-  echo "Invalid filter: $FILTER (expected none, actionable or workflow)" >&2
+if [[ -n "$FILTER" && "$FILTER" != "none" && "$FILTER" != "workflow" ]]; then
+  echo "Invalid filter: $FILTER (expected none or workflow)" >&2
   exit 64
 fi
 if [[ "$ENRICH" == "true" && "$ADAPTER" == "claude-routine" ]]; then

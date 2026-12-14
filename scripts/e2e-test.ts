@@ -17,7 +17,7 @@ import * as path from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { RotatingLogger } from "../src/logger.ts";
 import { McpEventsClient } from "../src/mcpClient.ts";
-import { T3Relay } from "../src/relay.ts";
+import { testRelay } from "../tests/testRelay.ts";
 import { StateStore } from "../src/state.ts";
 import { verifySignature, WebhookForwarder, type OutboundRelayEvent } from "../src/webhook.ts";
 
@@ -170,9 +170,6 @@ async function main(): Promise<void> {
     const logger = new RotatingLogger({ alsoConsole: true, minLevel: "info" });
     const config = {
       ...baseConfig,
-      webhookUrl,
-      webhookSecret: testSecret,
-      allowInsecureWebhook: true,
       dryRun: false,
       stateFile,
       deadLetterFile,
@@ -188,7 +185,7 @@ async function main(): Promise<void> {
       requestTimeoutMs: 5_000,
       logger,
     });
-    return { relay: new T3Relay({ config, client, state, forwarder, logger }), state };
+    return { relay: testRelay({ config, client, state, logger }, forwarder), state };
   };
 
   try {

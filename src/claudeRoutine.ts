@@ -28,10 +28,8 @@ export const SAFE_DATA_KEYS = [
   "prUrl",
   "headSha",
   "phase",
-  "stallKind",
   "reason",
   "affectedEventTypes",
-  "lastActivityAt",
 ] as const;
 
 /**

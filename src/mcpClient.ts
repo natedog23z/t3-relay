@@ -245,7 +245,7 @@ export class McpEventsClient {
   }
 
   /**
-   * Read-only MCP `tools/call` (used for t3_thread_read / t3_thread_list with the relay's
+   * Read-only MCP `tools/call` (used for t3_thread_read with the relay's
    * orchestration:read token). Returns the tool's structured result: `structuredContent` when
    * present, else the first text content block parsed as JSON. Throws on tool errors.
    */
@@ -566,19 +566,10 @@ function parseToolResult(name: string, result: Record<string, unknown>): unknown
   }
 }
 
-/** Minimal, safely parsed view of a T3 thread (from t3_thread_list / t3_thread_read). */
+/** Minimal, safely parsed view of a T3 thread (from t3_thread_read). */
 export interface T3ThreadSummary {
   readonly threadId: string;
-  readonly projectId: string | null;
   readonly title: string;
-  readonly status: string;
-  readonly parentThreadId: string | null;
-  readonly settled: boolean;
-  readonly archived: boolean;
-  /** ISO timestamp of the thread's last update. */
-  readonly updatedAt: string | null;
-  /** Subagent / background tasks the thread is still waiting on. */
-  readonly pendingBackgroundTasks: number;
   readonly providerInstanceId?: string | null;
   readonly model?: string | null;
 }
@@ -589,10 +580,9 @@ export interface T3ThreadRead {
   readonly agentMessages: ReadonlyArray<string>;
 }
 
-/** Read-only thread access used by the phase filter and stall check (injectable for tests). */
+/** Read-only thread access used by workflow and thread enrichment (injectable for tests). */
 export interface T3ThreadReader {
   readThread(threadId: string, signal?: AbortSignal, environmentId?: string): Promise<T3ThreadRead>;
-  listProjectThreads(projectId: string, signal?: AbortSignal): Promise<ReadonlyArray<T3ThreadSummary>>;
 }
 
 function str(rec: Record<string, unknown>, key: string): string | null {
@@ -609,20 +599,13 @@ export function parseThreadSummary(raw: unknown): T3ThreadSummary | null {
   const model = str(rec, "model");
   return {
     threadId,
-    projectId: str(rec, "projectId"),
     title: str(rec, "title") ?? "",
-    status: str(rec, "status") ?? "unknown",
-    parentThreadId: str(rec, "parentThreadId"),
-    settled: rec.settled === true,
-    archived: rec.archived === true,
-    updatedAt: str(rec, "updatedAt"),
-    pendingBackgroundTasks: Array.isArray(rec.pendingBackgroundTasks) ? rec.pendingBackgroundTasks.length : 0,
     ...(providerInstanceId ? { providerInstanceId } : {}),
     ...(model ? { model } : {}),
   };
 }
 
-/** T3ThreadReader over the relay's MCP client (t3_thread_read / t3_thread_list). */
+/** T3ThreadReader over the relay's MCP client (t3_thread_read). */
 export class McpThreadReader implements T3ThreadReader {
   constructor(
     private readonly client: Pick<McpEventsClient, "callTool">,
@@ -645,16 +628,5 @@ export class McpThreadReader implements T3ThreadReader {
       .sort((a, b) => (Number(b.position) || 0) - (Number(a.position) || 0))
       .map((i) => i.text as string);
     return { thread, agentMessages };
-  }
-
-  async listProjectThreads(projectId: string, signal?: AbortSignal): Promise<ReadonlyArray<T3ThreadSummary>> {
-    const raw = await this.client.callTool(
-      "t3_thread_list",
-      { projectId, includeSubagents: true, settled: false, limit: 50 },
-      { signal, timeoutMs: this.timeoutMs },
-    );
-    const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    if (!Array.isArray(rec.threads)) throw new Error("t3_thread_list returned no threads array");
-    return rec.threads.map(parseThreadSummary).filter((t): t is T3ThreadSummary => t !== null);
   }
 }

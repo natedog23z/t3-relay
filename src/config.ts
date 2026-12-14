@@ -5,8 +5,6 @@ import * as path from "node:path";
 export interface RelayConfig {
   readonly t3McpUrl: string;
   readonly t3McpToken: string | undefined;
-  readonly webhookUrl: string | undefined;
-  readonly webhookSecret: string | undefined;
   readonly allowInsecureWebhook: boolean;
   readonly eventTypesAllowlist: ReadonlySet<string> | null;
   /** Event types subscribed without subagent children (default: thread.run_settled). */
@@ -19,19 +17,12 @@ export interface RelayConfig {
   readonly deliveryMaxRetryMs: number;
   readonly deliveryRequestTimeoutMs: number;
   readonly gapCoalesceMs: number;
-  /** relay.tick period in ms (RELAY_TICK_INTERVAL_MINUTES); 0 disables ticks. */
-  readonly tickIntervalMs: number;
-  /** A target is active when it had a forwarded event delivered within this window (ms). */
-  readonly tickActiveWindowMs: number;
-  /** Actionable targets: a tagged parent idle this long with no running child is a relay.stall. */
-  readonly stallThresholdMs: number;
-  /** Timeout for read-only T3 thread reads (phase filter / stall check). */
+  /** Timeout for read-only T3 thread reads for enrichment. */
   readonly threadReadTimeoutMs: number;
   readonly stateFile: string;
   readonly deadLetterFile: string;
-  /** Per-project routing file (no secrets). When absent, .env provides one default target. */
+  /** Per-project routing file (no secrets). */
   readonly routesFile: string;
-  readonly hasRoutesFile: boolean;
   readonly logFile: string | undefined;
   readonly logMaxBytes: number;
   readonly logMaxFiles: number;
@@ -147,8 +138,6 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
   const dryRun = options.dryRun ?? false;
   const t3McpUrl = get("T3_MCP_URL") ?? "http://127.0.0.1:3773/mcp";
   const t3McpToken = get("T3_MCP_TOKEN");
-  const webhookUrl = get("GROKBOT_WEBHOOK_URL");
-  const webhookSecret = get("GROKBOT_WEBHOOK_SECRET");
   const allowInsecureWebhook = readBoolean(get("ALLOW_INSECURE_WEBHOOK"), false);
 
   try {
@@ -160,30 +149,6 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
   const routesFile = path.resolve(
     expandHome(options.routesFile ?? get("ROUTES_FILE") ?? "~/.config/t3-relay/routes.json"),
   );
-  const hasRoutesFile = fs.existsSync(routesFile);
-
-  // Legacy single-target mode: .env must supply the webhook (routes.json targets are validated
-  // in routing.ts, with secrets from the Keychain).
-  if (!dryRun && !hasRoutesFile) {
-    if (!webhookUrl) {
-      throw new Error("GROKBOT_WEBHOOK_URL is required (unless running with --dry-run)");
-    }
-    let parsedWebhook: URL;
-    try {
-      parsedWebhook = new URL(webhookUrl);
-    } catch {
-      throw new Error(`Invalid GROKBOT_WEBHOOK_URL: ${webhookUrl}`);
-    }
-    if (parsedWebhook.protocol !== "https:" && !allowInsecureWebhook) {
-      throw new Error(
-        `GROKBOT_WEBHOOK_URL must use https:// (set ALLOW_INSECURE_WEBHOOK=true only for local tests): ${webhookUrl}`,
-      );
-    }
-    if (!webhookSecret) {
-      throw new Error("GROKBOT_WEBHOOK_SECRET is required (unless running with --dry-run)");
-    }
-  }
-
   const rawEventTypes = get("EVENT_TYPES");
   const eventTypesAllowlist =
     rawEventTypes !== undefined
@@ -219,8 +184,6 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
   return {
     t3McpUrl,
     t3McpToken,
-    webhookUrl,
-    webhookSecret,
     allowInsecureWebhook,
     eventTypesAllowlist:
       eventTypesAllowlist && eventTypesAllowlist.size > 0 ? eventTypesAllowlist : null,
@@ -253,22 +216,6 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
       500,
     ),
     gapCoalesceMs: readPositiveInt(get("GAP_COALESCE_MS"), 1_500, "GAP_COALESCE_MS", 0),
-    tickIntervalMs:
-      readPositiveInt(
-        get("RELAY_TICK_INTERVAL_MINUTES"),
-        30,
-        "RELAY_TICK_INTERVAL_MINUTES",
-        0,
-      ) * 60_000,
-    tickActiveWindowMs:
-      readPositiveInt(
-        get("RELAY_TICK_ACTIVE_WINDOW_HOURS"),
-        6,
-        "RELAY_TICK_ACTIVE_WINDOW_HOURS",
-        1,
-      ) * 3_600_000,
-    stallThresholdMs:
-      readPositiveInt(get("STALL_THRESHOLD_MINUTES"), 10, "STALL_THRESHOLD_MINUTES", 1) * 60_000,
     threadReadTimeoutMs: readPositiveInt(
       get("THREAD_READ_TIMEOUT_MS"),
       5_000,
@@ -278,7 +225,6 @@ export function loadConfig(options: LoadConfigOptions = {}): RelayConfig {
     stateFile,
     deadLetterFile,
     routesFile,
-    hasRoutesFile,
     logFile,
     logMaxBytes: readPositiveInt(get("LOG_MAX_BYTES"), 10 * 1024 * 1024, "LOG_MAX_BYTES", 1024),
     logMaxFiles: readPositiveInt(get("LOG_MAX_FILES"), 5, "LOG_MAX_FILES", 1),

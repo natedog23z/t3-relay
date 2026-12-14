@@ -173,23 +173,29 @@ describe("EventEnricher", () => {
     });
   });
 
-  it("reports v2 progress and validates publication on end and sync without forwarding proof text", async () => {
-    const run = { ...swarm, workflow: "run-swarm", status: "completed", endedAt: new Date().toISOString(),
-      result: { outcome: "landed", stagesCompleted: 2, qaPassed: true, publishedSha, candidateSha: publishedSha, qaSha: publishedSha,
-        criteriaResults: [{ id: "one", proof: "runtime", status: "pass", action: "run", observed: "ok", evidence: "private evidence" }],
-        deferredWork: [] as string[], uncoveredCriteria: [], bouncedSlices: [] } };
-    const steps = [{ name: "snapshot/stage-2-of-2/goals-1", status: "completed" }];
-    const make = () => new EventEnricher({ workflowReader: makeReader([run], { [run.runId]: { run, steps } }),
-      logger: quietLogger(), machineName: "test" });
-    const event = { ...raw, type: "workflow.run_ended" };
-    const expected = { goalStage: 2, goalStages: 2, criteriaPassed: 1, criteriaTotal: 1, goalVerified: true };
-    const ended = await make().enrich(event);
-    expect(ended.data).toMatchObject(expected);
-    expect(JSON.stringify(ended.data)).not.toContain("private evidence");
-    expect((await make().pollWorkflowChanges(() => null))[0]!.data).toMatchObject(expected);
-    run.result.deferredWork.push("pending");
-    expect((await make().enrich(event)).data).toMatchObject({ goalVerified: false });
-  });
+  for (const version of ["v2", "v3"]) {
+    it(`reports ${version} progress and validates publication on end and sync without forwarding proof text`, async () => {
+      const run = { ...swarm, workflow: "run-swarm", status: "completed", endedAt: new Date().toISOString(),
+        result: { outcome: "landed", stagesCompleted: 2, qaPassed: true, publishedSha, candidateSha: publishedSha, qaSha: publishedSha,
+          criteriaResults: [{ id: "one", proof: "runtime", status: "pass", action: "run", observed: "ok", evidence: "private evidence" }],
+          ...(version === "v2" ? { deferredWork: [], uncoveredCriteria: [], bouncedSlices: [] } : {}) } };
+      const steps = [{ name: "snapshot/stage-2-of-2/goals-1", status: "completed" }];
+      const make = (input = run) => new EventEnricher({ workflowReader: makeReader([input], { [input.runId]: { run: input, steps } }),
+        logger: quietLogger(), machineName: "test" });
+      const event = { ...raw, type: "workflow.run_ended" };
+      const expected = { goalStage: 2, goalStages: 2, criteriaPassed: 1, criteriaTotal: 1, goalVerified: true };
+      const ended = await make().enrich(event);
+      expect(ended.data).toMatchObject(expected);
+      expect(JSON.stringify(ended.data)).not.toContain("private evidence");
+      expect((await make().pollWorkflowChanges(() => null))[0]!.data).toMatchObject(expected);
+      for (const key of ["deferredWork", "uncoveredCriteria", "bouncedSlices"]) {
+        for (const value of [["pending"], null, "invalid", false, {}]) {
+          const invalid = { ...run, result: { ...run.result, [key]: value } };
+          expect((await make(invalid).enrich(event)).data).toMatchObject({ goalVerified: false });
+        }
+      }
+    });
+  }
 
   it("syncs publish-only changes, including sync-upstream's publishedLabSha", async () => {
     const run = { ...swarm, workflow: "sync-upstream", result: { publishedLabSha: publishedSha, compareUrl } };
@@ -420,20 +426,11 @@ describe("EventEnricher", () => {
             threadId,
             projectId: "proj-crab",
             title: threadId,
-            status: "completed",
-            parentThreadId: null,
-            settled: false,
-            archived: false,
-            updatedAt: null,
-            pendingBackgroundTasks: 0,
             model: m?.model ?? null,
             providerInstanceId: m?.provider ?? null,
           },
           agentMessages: [],
         };
-      },
-      async listProjectThreads() {
-        return [];
       },
     };
 

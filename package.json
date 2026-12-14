@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Always-on macOS relay forwarding T3 Code MCP Events (SEP-3415) to a Grok Bot webhook",
+  "description": "Always-on macOS relay forwarding T3 Code MCP Events (SEP-3415) to webhooks and Claude routines",
   "scripts": {
     "start": "bun run src/index.ts",
     "dry-run": "bun run src/index.ts --dry-run",
