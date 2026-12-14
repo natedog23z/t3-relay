@@ -1,7 +1,6 @@
 import * as crypto from "node:crypto";
 import type { RotatingLogger } from "./logger.ts";
 import type { McpEventsClient, T3ThreadReader } from "./mcpClient.ts";
-import { parseLatestStatus } from "./phaseFilter.ts";
 import type { OutboundRelayEvent } from "./webhook.ts";
 
 export const WORKFLOW_STATE_SYNCED_TYPE = "workflow.state_synced";
@@ -371,7 +370,9 @@ function swarmProgress({ run, steps }: T3WorkflowRead): Record<string, unknown> 
     result.qaSha === result.publishedSha && result.candidateSha === result.publishedSha &&
     total > 0 && rows.length === total && passed.length === total && new Set(rows.map((r) => r.id)).size === total &&
     stage === stages && result.stagesCompleted === stages &&
-    [result.bouncedSlices, result.deferredWork, result.uncoveredCriteria].every((a) => Array.isArray(a) && a.length === 0);
+    [result.bouncedSlices, result.deferredWork, result.uncoveredCriteria].every(
+      (a) => a === undefined || (Array.isArray(a) && a.length === 0),
+    );
   return { ...progress, goalVerified: verified };
 }
 
@@ -694,7 +695,6 @@ export class EventEnricher {
           this.threadReader.readThread(threadId, signal),
           this.getEnvironments(signal),
         ]);
-        const status = parseLatestStatus(read.agentMessages);
         const extra: Record<string, unknown> = {
           where: envInfo?.localLabel ?? this.fallbackLocalLabel(),
           whereKind: "local",
@@ -702,9 +702,6 @@ export class EventEnricher {
         if (read.thread.title) extra.title = read.thread.title;
         if (read.thread.model) extra.model = read.thread.model;
         if (read.thread.providerInstanceId) extra.provider = read.thread.providerInstanceId;
-        if (status?.phase) extra.phase = status.phase;
-        if (status?.prNumber !== undefined) extra.prNumber = status.prNumber;
-        if (status?.headSha) extra.headSha = status.headSha;
         return { ...event, data: { ...data, ...extra } };
       } catch (err) {
         this.logger.warn("enricher could not read thread; forwarding raw event", {

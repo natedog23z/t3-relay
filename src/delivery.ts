@@ -39,8 +39,6 @@ export interface TargetQueueOptions {
   readonly maxRetryMs: number;
   readonly logger: RotatingLogger;
   readonly persistEnabled: boolean;
-  /** Called after each successful (2xx) delivery; never for dead-lettered events. */
-  readonly onDelivered?: (event: OutboundRelayEvent) => void;
 }
 
 /**
@@ -57,7 +55,6 @@ export class TargetQueue {
   private readonly maxRetryMs: number;
   private readonly logger: RotatingLogger;
   private readonly persistEnabled: boolean;
-  private readonly onDelivered: ((event: OutboundRelayEvent) => void) | undefined;
 
   private queue: QueuedEvent[] = [];
   private queuedIds = new Set<string>();
@@ -77,7 +74,6 @@ export class TargetQueue {
     this.maxRetryMs = options.maxRetryMs;
     this.logger = options.logger;
     this.persistEnabled = options.persistEnabled;
-    this.onDelivered = options.onDelivered;
     this.load();
   }
 
@@ -254,18 +250,6 @@ export class TargetQueue {
         });
       }
 
-      if (result.delivered && this.onDelivered) {
-        try {
-          this.onDelivered(head.event);
-        } catch (err) {
-          this.logger.warn("delivery listener failed", {
-            target: this.name,
-            eventId: head.event.eventId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-
       this.queue.shift();
       this.queuedIds.delete(head.event.eventId);
       if (!this.doneSet.has(head.event.eventId)) {
@@ -294,24 +278,17 @@ export interface DispatchOptions {
   readonly groupKey?: string | null;
 }
 
-/** Events that never wait in a coalesce window. */
-const COALESCE_BYPASS_TYPES: ReadonlySet<string> = new Set(["relay.tick"]);
-
 function dataProjectId(data: unknown): string | null {
   if (!data || typeof data !== "object") return null;
   const v = (data as Record<string, unknown>).projectId;
   return typeof v === "string" && v.length > 0 ? v : null;
 }
 
-/** Listener for successful deliveries: target name + the delivered event. */
-export type DeliveryListener = (target: string, event: OutboundRelayEvent) => void;
-
 /** Owns one TargetQueue per target and fans events out to them. */
 export class DeliveryDispatcher {
   private readonly queues = new Map<string, TargetQueue>();
   private readonly coalescers = new Map<string, Coalescer>();
   private readonly controller = new AbortController();
-  private readonly listeners: DeliveryListener[] = [];
   private started = false;
 
   constructor(targets: ReadonlyArray<ResolvedTarget>, options: DispatcherOptions) {
@@ -326,9 +303,6 @@ export class DeliveryDispatcher {
           maxRetryMs: options.maxRetryMs,
           logger: options.logger,
           persistEnabled: options.persistEnabled,
-          onDelivered: (event) => {
-            for (const listener of this.listeners) listener(target.name, event);
-          },
         }),
       );
       const { coalesceMs } = targetSettings(target);
@@ -354,11 +328,6 @@ export class DeliveryDispatcher {
     return this.coalescers.get(name);
   }
 
-  /** Registers a listener called after every successful (2xx) delivery to any target. */
-  onDelivered(listener: DeliveryListener): void {
-    this.listeners.push(listener);
-  }
-
   get targetNames(): ReadonlyArray<string> {
     return Array.from(this.queues.keys());
   }
@@ -382,7 +351,7 @@ export class DeliveryDispatcher {
       const q = this.queues.get(name);
       if (!q) throw new Error(`Unknown delivery target: ${name}`);
       const coalescer = this.coalescers.get(name);
-      if (coalescer && !COALESCE_BYPASS_TYPES.has(event.type)) {
+      if (coalescer) {
         const groupKey = options.groupKey !== undefined ? options.groupKey : dataProjectId(event.data);
         if (coalescer.add(event, groupKey)) accepted.push(name);
       } else if (q.enqueue(event)) {
