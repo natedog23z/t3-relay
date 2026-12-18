@@ -10,7 +10,7 @@ import {
   type T3ThreadReader,
 } from "./mcpClient.ts";
 import type { DeliveryDispatcher } from "./delivery.ts";
-import { EventEnricher, McpWorkflowReader, type T3WorkflowReader } from "./enricher.ts";
+import { EventEnricher, MISSION_INTERNALS, McpWorkflowReader, type T3WorkflowReader } from "./enricher.ts";
 import { Router, shouldForwardWorkflow, targetSettings, type RoutingTable } from "./routing.ts";
 import type { StateStore } from "./state.ts";
 import type { OutboundRelayEvent } from "./webhook.ts";
@@ -93,6 +93,7 @@ export class T3Relay {
   private readonly workflowSyncIntervalMs: number;
   private started = false;
   private readonly workflowTargets: ReadonlySet<string>;
+  private readonly routineTargets: ReadonlySet<string>;
   /** Targets with enrich: true (observability boards receiving workflow/thread metadata & live step sync). */
   private readonly enrichedTargets: ReadonlySet<string>;
   readonly enricher: EventEnricher;
@@ -108,12 +109,16 @@ export class T3Relay {
     this.workflowTargets = new Set(
       routing.targets.filter((t) => targetSettings(t).filter === "workflow").map((t) => t.name),
     );
+    this.routineTargets = new Set(
+      routing.targets.filter((t) => targetSettings(t).adapter === "claude-routine").map((t) => t.name),
+    );
     this.enrichedTargets = new Set(
       routing.targets.filter((t) => targetSettings(t).enrich).map((t) => t.name),
     );
     this.workflowSyncIntervalMs = deps.workflowSyncIntervalMs ?? 5_000;
     const threadReader = deps.threadReader ?? new McpThreadReader(deps.client, deps.config.threadReadTimeoutMs);
     this.enricher = new EventEnricher({
+      hasProjectRoute: (id) => Boolean(routing.routes.get(id)?.length),
       workflowReader:
         deps.workflowReader ??
         new McpWorkflowReader(deps.client, Math.min(deps.config.threadReadTimeoutMs, 2_500), deps.config.machineName),
@@ -530,18 +535,39 @@ export class T3Relay {
     };
 
     try {
-      const decision = this.router.route(outbound);
-      const targets = decision.targets.filter(
-        (name) => !this.workflowTargets.has(name) || shouldForwardWorkflow(outbound),
-      );
-      const plain = targets.filter((name) => !this.enrichedTargets.has(name));
-      const enriched = targets.filter((name) => this.enrichedTargets.has(name));
-      const dispatchOptions = { groupKey: decision.projectId };
-      const accepted = this.dispatcher.dispatch(outbound, plain, dispatchOptions);
+      let decision = this.router.route(outbound);
+      const identity = await this.enricher.classify(outbound, signal);
+      const accepted: string[] = [];
+      if (identity?.workflow === "run-mission") {
+        if (outbound.type.startsWith("workflow.")) {
+          // Only a parent end may wake a project routine, even if it opted
+          // into unfiltered events. Dedup alternate event IDs using the
+          // existing durable per-target queue, keyed by parent run ID.
+          const terminal = outbound.type === "workflow.run_ended";
+          const data = outbound.data as Record<string, unknown>;
+          const event = await this.enricher.enrich({
+            ...outbound,
+            eventId: terminal ? `mission-end:${data.workflowRunId}` : outbound.eventId,
+            data: { workflow: "run-mission", workflowRunId: data.workflowRunId, projectId: decision.projectId },
+          }, signal, identity.read);
+          if (!decision.projectId) decision = this.router.route(event);
+          const targets = decision.reason === "default" ? [] : decision.targets.filter((name) =>
+            this.enrichedTargets.has(name) || (terminal && this.routineTargets.has(name)));
+          accepted.push(...this.dispatcher.dispatch(event, targets, { groupKey: decision.projectId }));
+        }
+      } else if (identity && !MISSION_INTERNALS.has(identity.workflow ?? "")) {
+        const dispatchOptions = { groupKey: decision.projectId };
+        const targets = decision.targets.filter(
+          (name) => !this.workflowTargets.has(name) || shouldForwardWorkflow(outbound),
+        );
+        const plain = targets.filter((name) => !this.enrichedTargets.has(name));
+        const enriched = targets.filter((name) => this.enrichedTargets.has(name));
+        accepted.push(...this.dispatcher.dispatch(outbound, plain, dispatchOptions));
 
-      if (enriched.length > 0) {
-        const enrichedEvent = await this.enricher.enrich(outbound, signal);
-        accepted.push(...this.dispatcher.dispatch(enrichedEvent, enriched, dispatchOptions));
+        if (enriched.length > 0) {
+          const enrichedEvent = await this.enricher.enrich(outbound, signal, identity.read);
+          accepted.push(...this.dispatcher.dispatch(enrichedEvent, enriched, dispatchOptions));
+        }
       }
 
       this.logger.debug("event routed", {
@@ -658,6 +684,8 @@ export class T3Relay {
       for (const evt of events) {
         const decision = this.router.route(evt);
         const matched = decision.targets.filter((t) => this.enrichedTargets.has(t));
+        const mission = (evt.data as Record<string, unknown>).workflow === "run-mission";
+        if (mission && (decision.reason === "default" || !matched.length)) continue;
         const dest = matched.length > 0 ? matched : targets;
         const accepted = this.dispatcher.dispatch(evt, dest, { groupKey: decision.projectId });
         queued += accepted.length;

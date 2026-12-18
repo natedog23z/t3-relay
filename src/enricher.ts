@@ -376,6 +376,44 @@ function swarmProgress({ run, steps }: T3WorkflowRead): Record<string, unknown> 
   return { ...progress, goalVerified: verified };
 }
 
+// Mission workers and operator workflows never produce separate cards or routine wakes.
+export const MISSION_INTERNALS: ReadonlySet<string> = new Set(["mission-wave", "mission-control", "mission-reconcile"]);
+
+const MISSION_PHASES = new Set([
+  "deciding", "running", "paused", "stopping", "final-qa", "blocked", "incomplete", "complete", "cancelled", "cleanup-pending",
+]);
+const MISSION_MARKER = /^mission\/(\d+)\/([a-z][a-z0-9-]{0,39})\/(\d+)\/(\d+)\/(\d+)\/(\d+)\/([a-f0-9]{40}|none)\/(\d+)$/;
+
+// Build from scratch. In particular, run titles, results, instructions and raw step names
+// can contain the brief or operator steering and must never leave the host.
+function missionFields({ run, steps }: T3WorkflowRead, hasRoute?: (id: string) => boolean): Record<string, unknown> {
+  const projectId = run.tags?.find((t) => /^project:[\w.:-]{1,200}$/.test(t))?.slice(8);
+  const repo = run.tags?.find((t) => REPO_TAG_RE.test(t));
+  const missionId = run.tags?.find((t) => /^mission:[a-z][a-z0-9-]{0,39}$/.test(t))?.slice(8);
+  const outcome = str(resultRecord(run.result), "outcome");
+  const out: Record<string, unknown> = {
+    workflow: "run-mission", workflowRunId: run.runId, workflowStatus: run.status,
+    ...(repo && { repo }), ...(missionId && { missionId }), ...(run.startedAt && { startedAt: run.startedAt }),
+  };
+  if (projectId && hasRoute?.(projectId)) out.projectId = projectId;
+  if (outcome && ["complete", "blocked", "incomplete", "cancelled"].includes(outcome)) out.outcome = outcome;
+  let latest = -1;
+  for (const step of steps) {
+    if (step.status !== "completed" && step.status !== "succeeded") continue;
+    const m = MISSION_MARKER.exec(step.name);
+    if (!m || !MISSION_PHASES.has(m[2]!)) continue;
+    const missionRevision = Number(m[1]), missionWave = Number(m[3]), missionMaxWaves = Number(m[4]);
+    const vmCreatesLeft = Number(m[5]), vmMinutesLeft = Number(m[6]), steeringRevision = Number(m[8]);
+    if (![missionRevision, missionWave, missionMaxWaves, vmCreatesLeft, vmMinutesLeft, steeringRevision].every(Number.isSafeInteger)
+      || missionMaxWaves < 1 || missionWave > missionMaxWaves || missionRevision <= latest) continue;
+    latest = missionRevision;
+    Object.assign(out, { missionRevision, missionPhase: m[2], missionWave, missionMaxWaves, vmCreatesLeft, vmMinutesLeft, steeringRevision });
+    if (m[7] !== "none") out.missionSha = m[7];
+    else delete out.missionSha;
+  }
+  return out;
+}
+
 function extractWorkflowFields(
   read: T3WorkflowRead,
   stepMetas: ReadonlyMap<string, StepRuntimeMeta>,
@@ -519,6 +557,7 @@ export interface EventEnricherOptions {
   readonly threadReader?: T3ThreadReader;
   readonly logger: RotatingLogger;
   readonly machineName: string;
+  readonly hasProjectRoute?: (id: string) => boolean;
   readonly now?: () => number;
 }
 
@@ -534,13 +573,14 @@ interface CachedThreadMeta {
  * Enriches events for observability targets (`enrich: true` in routes.json, such as t3-board)
  * with live workflow/thread metadata (models, local vs cloud VM location, steps) from local
  * T3 MCP, and polls active workflows for step transitions.
- * Never used for claude-routine targets (which remain strictly IDs-only).
+ * Routine targets receive IDs only, including when a Mission is resolved through its run tags.
  */
 export class EventEnricher {
   private readonly workflowReader: T3WorkflowReader | undefined;
   private readonly threadReader: T3ThreadReader | undefined;
   private readonly logger: RotatingLogger;
   private readonly machineName: string;
+  private readonly hasProjectRoute?: (id: string) => boolean;
   private readonly now: () => number;
   /** runId -> last emitted state signature. */
   private readonly lastSyncedSig = new Map<string, string>();
@@ -555,6 +595,7 @@ export class EventEnricher {
     this.threadReader = options.threadReader;
     this.logger = options.logger;
     this.machineName = options.machineName;
+    this.hasProjectRoute = options.hasProjectRoute;
     this.now = options.now ?? Date.now;
   }
 
@@ -659,16 +700,54 @@ export class EventEnricher {
     return out;
   }
 
-  async enrich(event: OutboundRelayEvent, signal?: AbortSignal): Promise<OutboundRelayEvent> {
+  // Thread events often have only workflowRunId. Resolve before *any* fan-out,
+  // including plain targets which otherwise bypass enrichment entirely.
+  async classify(event: OutboundRelayEvent, signal?: AbortSignal): Promise<{
+    workflow: string | null; read?: T3WorkflowRead;
+  } | null> {
+    const data = asRec(event.data);
+    const id = str(data, "workflowRunId");
+    const workflow = str(data, "workflow");
+    if (workflow === "run-mission" && !id) return null;
+    if (workflow && workflow !== "workflow") return { workflow };
+    if (!id) {
+      if (event.type.startsWith("workflow.") || workflow || str(data, "parentWorkflowRunId")) return null;
+      return { workflow: null };
+    }
+    try {
+      const read = await this.workflowReader?.readRun(id, signal);
+      if (read?.run.runId === id && read.run.workflow && read.run.workflow !== "workflow") {
+        return { workflow: read.run.workflow, read };
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      // Leave ingest's durable cursor at the previous occurrence on transport failures.
+      if (event.type === "workflow.run_ended") throw new Error("Cannot classify terminal workflow event, retrying");
+    }
+    this.logger.warn("workflow identity unavailable; skipping unclassified event", { eventId: event.eventId });
+    return null;
+  }
+
+  async enrich(event: OutboundRelayEvent, signal?: AbortSignal, existing?: T3WorkflowRead): Promise<OutboundRelayEvent> {
     if (event.type.startsWith("relay.")) return event;
     const data = asRec(event.data);
     const workflowRunId = str(data, "workflowRunId");
     const threadId = str(data, "threadId");
+    const projectId = str(data, "projectId");
+    if (str(data, "workflow") === "run-mission") {
+      // Even when the lookup fails we can wake by ID. Sync will recover progress.
+      const read = existing ?? (workflowRunId && this.workflowReader
+        ? await this.workflowReader.readRun(workflowRunId, signal).catch(() => null) : null);
+      const fields = read?.run.workflow === "run-mission" && read.run.runId === workflowRunId
+        ? missionFields(read, this.hasProjectRoute) : { workflow: "run-mission", workflowRunId };
+      return { ...event, data: { ...fields, ...(projectId && { projectId }) } };
+    }
 
     if (workflowRunId && this.workflowReader) {
       try {
-        const read = await this.workflowReader.readRun(workflowRunId, signal);
+        const read = existing ?? await this.workflowReader.readRun(workflowRunId, signal);
         if (read) {
+          if (read.run.workflow === "run-mission") return { ...event, data: missionFields(read, this.hasProjectRoute) };
           const envInfo = await this.getEnvironments(signal, read.steps);
           const stepMetas = await this.resolveStepMetas(read.steps, envInfo, signal);
           const extra = extractWorkflowFields(read, stepMetas, envInfo, this.fallbackLocalLabel(), threadId);
@@ -716,6 +795,7 @@ export class EventEnricher {
   }
 
   private stateSignature(read: T3WorkflowRead, fields: Record<string, unknown>): string {
+    if (read.run.workflow === "run-mission") return JSON.stringify(fields);
     const steps = Array.isArray(fields.steps) ? (fields.steps as Array<Record<string, unknown>>) : [];
     return JSON.stringify({
       status: read.run.status,
@@ -765,6 +845,7 @@ export class EventEnricher {
     let recentEndedCount = 0;
 
     for (const run of runs) {
+      if (MISSION_INTERNALS.has(run.workflow)) continue;
       if (QUIET_WORKFLOWS.has(run.workflow) && run.status !== "paused" && run.status !== "stopped") continue;
       if (ACTIVE_WORKFLOW_STATUSES.has(run.status)) {
         candidates.push(run);
@@ -794,10 +875,15 @@ export class EventEnricher {
         });
         continue;
       }
-      if (!read) continue;
-      const envInfo = await this.getEnvironments(signal, read.steps);
-      const stepMetas = await this.resolveStepMetas(read.steps, envInfo, signal);
-      const fields = extractWorkflowFields(read, stepMetas, envInfo, this.fallbackLocalLabel());
+      if (!read || read.run.runId !== candidate.runId || read.run.workflow !== candidate.workflow) continue;
+      let fields: Record<string, unknown>;
+      if (read.run.workflow === "run-mission") {
+        fields = missionFields(read, this.hasProjectRoute);
+      } else {
+        const envInfo = await this.getEnvironments(signal, read.steps);
+        const stepMetas = await this.resolveStepMetas(read.steps, envInfo, signal);
+        fields = extractWorkflowFields(read, stepMetas, envInfo, this.fallbackLocalLabel());
+      }
       const sig = this.stateSignature(read, fields);
       if (this.lastSyncedSig.get(candidate.runId) === sig) continue;
       this.lastSyncedSig.set(candidate.runId, sig);

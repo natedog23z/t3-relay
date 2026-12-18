@@ -8,8 +8,9 @@ import { testRelay } from "./testRelay.ts";
 import { RotatingLogger } from "../src/logger.ts";
 import { McpEventsClient } from "../src/mcpClient.ts";
 import { MockT3McpServer, waitFor } from "./helpers.ts";
-import { buildSubscriptionArguments } from "../src/relay.ts";
-import { buildRoutingTable } from "../src/routing.ts";
+import { DeliveryDispatcher } from "../src/delivery.ts";
+import { buildSubscriptionArguments, T3Relay } from "../src/relay.ts";
+import { buildRoutingTable, type ResolvedTarget } from "../src/routing.ts";
 import { StateStore } from "../src/state.ts";
 import { signPayload, verifySignature, WebhookForwarder, type OutboundRelayEvent } from "../src/webhook.ts";
 
@@ -486,4 +487,72 @@ it("resumes old state and discards obsolete target activity on save", () => {
   expect(state.getThreadProject("thread")).toBe("p1");
   state.recordDelivered("event", "e2", "c2");
   expect(JSON.parse(fs.readFileSync(stateFile, "utf8"))).not.toHaveProperty("targetActivity");
+});
+
+it("isolates Mission events before fan-out and deduplicates the terminal parent wake by run", async () => {
+  const config = loadConfig({ envFile: EMPTY_ENV_FILE, env: {}, stateFile: path.join(makeTempDir(), "state.json") });
+  const state = new StateStore({ stateFile: config.stateFile, deadLetterFile: config.deadLetterFile, persistEnabled: false });
+  const logger = new RotatingLogger({ alsoConsole: false });
+  const base = { url: undefined, secret: undefined, deadLetterFile: config.deadLetterFile };
+  const targets: ResolvedTarget[] = [
+    { ...base, name: "board", enrich: true },
+    { ...base, name: "claude", adapter: "claude-routine", filter: "none", coalesceMs: 0 },
+  ];
+  const board: OutboundRelayEvent[] = [];
+  const claude: OutboundRelayEvent[] = [];
+  const dispatcher = new DeliveryDispatcher(targets, {
+    stateDir: state.stateDir, logger, maxRetryMs: 100, persistEnabled: false,
+    makeForwarder: (t) => ({
+      async forward(e) {
+        (t.name === "board" ? board : claude).push(e);
+        return { delivered: true, attempts: 1, elapsedMs: 0 };
+      },
+    }),
+  });
+  const relay = new T3Relay({
+    config, state, logger, dispatcher, client: new McpEventsClient({ url: config.t3McpUrl }),
+    routing: { targets, routes: new Map([["p", ["board", "claude"]]]), defaultTargets: ["board", "claude"] },
+    workflowReader: {
+      async listRuns() { return []; },
+      async readRun(runId) {
+        if (runId === "unknown") throw new Error("offline");
+        const workflow = runId === "child" ? "mission-wave" : "run-mission";
+        return { run: { runId, workflow, tags: [runId === "tagged" ? "project:p" : "project:unknown"], status: "completed", title: "private", result: { outcome: "blocked", report: "private" } }, steps: [] };
+      },
+    },
+  });
+  let id = 0;
+  const emit = (name: string, data: Record<string, unknown>) => relay["processOccurrence"](name, {
+    eventId: "e" + ++id, timestamp: new Date().toISOString(), name, data,
+  }, new AbortController().signal);
+  dispatcher.start();
+  try {
+    const parent = { workflowRunId: "parent", workflow: "run-mission", title: "private" };
+    await emit("thread.run_settled", { workflowRunId: "parent", projectId: "p", title: "private" });
+    await emit("workflow.needs_input", parent);
+    await emit("workflow.run_paused", parent);
+    await emit("workflow.run_ended", { projectId: "p", workflowRunId: "child", secret: "private" });
+    await expect(emit("workflow.run_ended", { projectId: "p", workflowRunId: "unknown", secret: "private" })).rejects.toThrow("retrying");
+    await emit("workflow.run_ended", { projectId: "p", workflow: "mission-control" });
+    await emit("workflow.run_ended", { projectId: "p", workflow: "mission-reconcile" });
+    await emit("workflow.run_ended", parent);
+    await emit("workflow.run_ended", { workflowRunId: "parent" });
+    await dispatcher.waitForIdle();
+    expect(board.map((e) => e.type)).toEqual(["workflow.needs_input", "workflow.run_paused", "workflow.run_ended"]);
+    expect(claude).toHaveLength(1);
+    expect(claude[0]).toMatchObject({ type: "workflow.run_ended", data: {
+      workflow: "run-mission", workflowRunId: "parent", projectId: "p", outcome: "blocked",
+    } });
+    expect(JSON.stringify([board, claude])).not.toContain("private");
+    await emit("workflow.run_ended", { workflow: "run-mission", workflowRunId: "unmapped" });
+    await emit("workflow.run_ended", { workflow: "run-mission", workflowRunId: "tagged" });
+    await emit("workflow.run_ended", { workflow: "run-swarm", projectId: "p" });
+    await dispatcher.waitForIdle();
+    expect(JSON.stringify(board)).not.toContain("unmapped");
+    expect(claude).toHaveLength(3);
+    expect(claude[1]?.data).toMatchObject({ workflowRunId: "tagged", projectId: "p" });
+    expect(claude[2]?.data).toMatchObject({ workflow: "run-swarm" });
+  } finally {
+    await dispatcher.stop();
+  }
 });
