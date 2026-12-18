@@ -496,3 +496,47 @@ describe("EventEnricher", () => {
     ).toThrow(/not allowed/);
   });
 });
+
+describe("Mission snapshots", () => {
+  const sha = "a".repeat(40);
+  const run = {
+    runId: "mission-1", workflow: "run-mission", title: "private brief", detail: "private notes",
+    status: "running", tags: ["owner/demo", "mission:save-game"],
+    result: { secret: "private steering" },
+  };
+  const marker = (revision: number, phase: string) => ({
+    name: `mission/${revision}/${phase}/1/3/4/50/${sha}/1`, status: "completed",
+  });
+
+  it("whitelists status from the highest committed revision for raw events and step-only updates", async () => {
+    const steps = [
+      marker(2, "running"), marker(1, "deciding"), marker(5, "bad phase"), marker(6, "private"),
+      { ...marker(4, "complete"), status: "running" },
+      { name: "private instructions", status: "completed", threadId: "private" },
+    ];
+    const children = ["mission-wave", "mission-control", "mission-reconcile"].map((workflow) =>
+      ({ ...run, runId: workflow, workflow }));
+    const enricher = new EventEnricher({
+      workflowReader: makeReader([run, ...children], {
+        [run.runId]: { run, steps }, ...Object.fromEntries(children.map((r) => [r.runId, { run: r, steps }])),
+      }),
+      logger: quietLogger(), machineName: "mac",
+    });
+    const fields = {
+      workflow: "run-mission", workflowRunId: run.runId, workflowStatus: "running",
+      projectId: "p1", repo: "owner/demo", missionId: "save-game",
+      missionRevision: 2, missionPhase: "running", missionWave: 1, missionMaxWaves: 3,
+      vmCreatesLeft: 4, vmMinutesLeft: 50, missionSha: sha, steeringRevision: 1,
+    };
+    const raw: OutboundRelayEvent = {
+      type: "workflow.run_started", eventId: "e1", timestamp: new Date().toISOString(), source: "t3-relay", machine: "mac",
+      data: { workflowRunId: run.runId, workflow: run.workflow, projectId: "p1", secret: "private", missionRevision: 5 },
+    };
+    expect((await enricher.enrich(raw)).data).toEqual(fields);
+    const poll = () => enricher.pollWorkflowChanges(() => "p1");
+    expect((await poll()).map((e) => e.data)).toEqual([fields]);
+    expect(await poll()).toEqual([]);
+    steps.push({ ...marker(3, "final-qa"), status: "succeeded" });
+    expect((await poll()).map((e) => e.data)).toEqual([{ ...fields, missionRevision: 3, missionPhase: "final-qa" }]);
+  });
+});
