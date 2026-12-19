@@ -1,3 +1,4 @@
+import { nativeEvents, nativeThread } from "./native.ts";
 import * as crypto from "node:crypto";
 import type { RelayConfig } from "./config.ts";
 import type { RotatingLogger } from "./logger.ts";
@@ -535,6 +536,11 @@ export class T3Relay {
     };
 
     try {
+      const file = process.env.T3_NATIVE_MISSION_DB;
+      if (file && nativeThread(file, outbound.data)) {
+        this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
+        return true;
+      }
       let decision = this.router.route(outbound);
       const identity = await this.enricher.classify(outbound, signal);
       const accepted: string[] = [];
@@ -668,19 +674,38 @@ export class T3Relay {
    * Polls T3 Code's active workflows every few seconds for `enrich: true` targets so Mission
    * Control reflects step starts/transitions in near-real-time (even during long-running steps).
    */
+  private syncNative(): number {
+    const file = process.env.T3_NATIVE_MISSION_DB;
+    if (!file) return 0;
+    let queued = 0;
+    try {
+      for (const event of nativeEvents(file, this.config.machineName)) {
+        const decision = this.router.route(event);
+        if (decision.reason !== "project") continue;
+        const notify = event.type === "workflow.run_ended" || (event.data as {missionPhase:string}).missionPhase === "blocked";
+        const targets = decision.targets.filter(t => this.enrichedTargets.has(t) || (notify && this.routineTargets.has(t)));
+        queued += this.dispatcher.dispatch(event, targets, { groupKey: decision.projectId }).length;
+      }
+    } catch {
+      this.logger.warn("native Mission sync unavailable", {});
+    }
+    return queued;
+  }
+
   async syncWorkflows(): Promise<number> {
     if (this.stopController.signal.aborted || this.enrichedTargets.size === 0) return 0;
     if (this.workflowSyncPromise) return 0;
 
     const task = (async () => {
+      const nativeCount = this.syncNative();
       const events = await this.enricher.pollWorkflowChanges(
         (runId) => this.state.getThreadProject(`wf:${runId}`),
         this.stopController.signal,
       );
-      if (this.stopController.signal.aborted || events.length === 0) return 0;
+      if (this.stopController.signal.aborted || events.length === 0) return nativeCount;
 
       const targets = Array.from(this.enrichedTargets);
-      let queued = 0;
+      let queued = nativeCount;
       for (const evt of events) {
         const decision = this.router.route(evt);
         const matched = decision.targets.filter((t) => this.enrichedTargets.has(t));
