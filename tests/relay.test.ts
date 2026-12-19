@@ -512,7 +512,7 @@ it("isolates Mission events before fan-out and deduplicates the terminal parent 
   });
   const relay = new T3Relay({
     config, state, logger, dispatcher, client: new McpEventsClient({ url: config.t3McpUrl }),
-    routing: { targets, routes: new Map([["p", ["board", "claude"]]]), defaultTargets: ["board", "claude"] },
+    routing: { targets, routes: new Map([["p", ["board", "claude"]], ["mcp:game-lab", ["board", "claude"]]]), defaultTargets: ["board", "claude"] },
     workflowReader: {
       async listRuns() { return []; },
       async readRun(runId) {
@@ -560,14 +560,14 @@ it("isolates Mission events before fan-out and deduplicates the terminal parent 
     try {
       process.env.T3_NATIVE_MISSION_DB = file;
       db.exec("CREATE TABLE native_events(payload TEXT,updated INTEGER); CREATE TABLE native_threads(id TEXT); INSERT INTO native_threads VALUES('parent')");
-      const record = { missionId: "orbit", repo: "natedog23z/game-lab", projectId: "p", native: "code/1/5/none/0/1",
+      const record = { missionId: "orbit", repo: "natedog23z/game-lab", projectId: "mcp:game-lab", native: "code/1/5/none/0/1",
         missionRevision: 1, missionPhase: "running", workflowStatus: "running", missionWave: 1, missionMaxWaves: 3,
         vmCreatesLeft: 0, vmMinutesLeft: 4, steeringRevision: 0 };
       const insert = db.query("INSERT INTO native_events VALUES (?,1)");
       insert.run(JSON.stringify(record));
       insert.run(JSON.stringify({ ...record, missionId: "unmapped", projectId: "other" }));
       const count = board.length;
-      await emit("thread.run_settled", { threadId: "parent", projectId: "p", title: "private" });
+      await emit("thread.run_settled", { threadId: "parent", projectId: "mcp:game-lab", title: "private" });
       await relay.syncWorkflows();
       await dispatcher.waitForIdle();
       expect(board).toHaveLength(count + 1);
@@ -578,7 +578,7 @@ it("isolates Mission events before fan-out and deduplicates the terminal parent 
       await dispatcher.waitForIdle();
       expect(board).toHaveLength(count + 2);
       expect(claude).toHaveLength(4);
-      expect(claude.at(-1)?.data).toMatchObject({ workflowRunId: "native-orbit", projectId: "p" });
+      expect(claude.at(-1)?.data).toMatchObject({ workflowRunId: "native-orbit", projectId: "mcp:game-lab" });
     } finally {
       db.close();
       if (previous === undefined) delete process.env.T3_NATIVE_MISSION_DB;

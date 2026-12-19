@@ -49,7 +49,7 @@ export function nativeEvents(
         typeof d.missionId !== "string" ||
         !/^[a-z][a-z0-9-]{0,39}$/.test(d.missionId) ||
         typeof d.projectId !== "string" ||
-        !/^[\w.-]{1,150}$/.test(d.projectId) ||
+        !/^(?:mcp:)?[\w.-]{1,150}$/.test(d.projectId) ||
         typeof d.native !== "string" ||
         !/^(plan|code|hill|qa|idle)\/\d{1,6}\/\d{1,6}\/(none|cleanup|blocked|wake|retry|failed)\/[01]\/\d$/.test(
           d.native,
