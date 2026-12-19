@@ -16,7 +16,7 @@ test("native revisions have stable identity, explicit routing and no private pay
     const d = {
       missionId: "orbit",
       repo: "natedog23z/game-lab",
-      projectId: "game",
+      projectId: "mcp:game-lab",
       native: "hill/4/10/retry/1/1",
       missionPhase: "running",
       workflowStatus: "running",
@@ -49,7 +49,7 @@ test("native revisions have stable identity, explicit routing and no private pay
     expect(events[1]).toMatchObject({
       type: "workflow.run_ended",
       data: {
-        projectId: "game",
+        projectId: "mcp:game-lab",
         workflowRunId: "native-orbit",
         outcome: "complete",
       },
