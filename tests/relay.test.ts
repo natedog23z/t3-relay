@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -552,6 +553,37 @@ it("isolates Mission events before fan-out and deduplicates the terminal parent 
     expect(claude).toHaveLength(3);
     expect(claude[1]?.data).toMatchObject({ workflowRunId: "tagged", projectId: "p" });
     expect(claude[2]?.data).toMatchObject({ workflow: "run-swarm" });
+
+    const previous = process.env.T3_NATIVE_MISSION_DB;
+    const file = path.join(makeTempDir(), "native.db");
+    const db = new Database(file, { create: true });
+    try {
+      process.env.T3_NATIVE_MISSION_DB = file;
+      db.exec("CREATE TABLE native_events(payload TEXT,updated INTEGER); CREATE TABLE native_threads(id TEXT); INSERT INTO native_threads VALUES('parent')");
+      const record = { missionId: "orbit", repo: "natedog23z/game-lab", projectId: "p", native: "code/1/5/none/0/1",
+        missionRevision: 1, missionPhase: "running", workflowStatus: "running", missionWave: 1, missionMaxWaves: 3,
+        vmCreatesLeft: 0, vmMinutesLeft: 4, steeringRevision: 0 };
+      const insert = db.query("INSERT INTO native_events VALUES (?,1)");
+      insert.run(JSON.stringify(record));
+      insert.run(JSON.stringify({ ...record, missionId: "unmapped", projectId: "other" }));
+      const count = board.length;
+      await emit("thread.run_settled", { threadId: "parent", projectId: "p", title: "private" });
+      await relay.syncWorkflows();
+      await dispatcher.waitForIdle();
+      expect(board).toHaveLength(count + 1);
+      expect(claude).toHaveLength(3);
+      insert.run(JSON.stringify({ ...record, missionRevision: 2, missionPhase: "complete", workflowStatus: "completed" }));
+      await relay.syncWorkflows();
+      await relay.syncWorkflows();
+      await dispatcher.waitForIdle();
+      expect(board).toHaveLength(count + 2);
+      expect(claude).toHaveLength(4);
+      expect(claude.at(-1)?.data).toMatchObject({ workflowRunId: "native-orbit", projectId: "p" });
+    } finally {
+      db.close();
+      if (previous === undefined) delete process.env.T3_NATIVE_MISSION_DB;
+      else process.env.T3_NATIVE_MISSION_DB = previous;
+    }
   } finally {
     await dispatcher.stop();
   }

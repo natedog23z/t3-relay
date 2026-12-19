@@ -94,3 +94,7 @@ launchctl bootout gui/$(id -u)/com.t3workflow.t3-relay
 # Logs
 tail -f ~/Library/Logs/t3-relay.log
 ```
+
+### Supervised Game Lab pilot
+
+After the kit creates its Mission database, point T3_NATIVE_MISSION_DB at the absolute path to ~/.local/state/t3-thread-missions/missions.db and configure an explicit Game Lab project route to the enriched Board and routine. Leave the variable unset to disable. Keep the file readable while enabled. The relay reads the latest sanitized snapshot and suppresses ordinary registered parent and child events. Only blocked and terminal revisions reach the routine. A native- prefix on workflowRunId identifies a synthetic Board group. Use the parent conversation for control. No workflow runs for that group.
