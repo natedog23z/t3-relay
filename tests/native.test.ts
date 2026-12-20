@@ -31,6 +31,7 @@ test("native revisions have stable identity, explicit routing and no private pay
     for (const row of [
       d,
       { ...d, native: "private" },
+      { ...d, missionId: "saved", missionPhase: "stopped-with-progress", workflowStatus: "stopped", missionSha: "a".repeat(40) },
       {
         ...d,
         missionRevision: 3,
@@ -44,9 +45,13 @@ test("native revisions have stable identity, explicit routing and no private pay
     expect(nativeThread(path, { parentThreadId: "parent" })).toBe(true);
     expect(nativeThread(path, { threadId: "other" })).toBe(false);
     const events = nativeEvents(path, "mini");
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events).toEqual(nativeEvents(path, "mini"));
     expect(events[1]).toMatchObject({
+      type: "workflow.run_ended",
+      data: { outcome: "stopped-with-progress", workflowStatus: "stopped", missionSha: "a".repeat(40) },
+    });
+    expect(events[2]).toMatchObject({
       type: "workflow.run_ended",
       data: {
         projectId: "mcp:game-lab",

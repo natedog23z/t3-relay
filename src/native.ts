@@ -65,6 +65,7 @@ export function nativeEvents(
           "blocked",
           "cleanup-pending",
           "incomplete",
+          "stopped-with-progress",
           "cancelled",
           "complete",
         ].includes(d.missionPhase)
@@ -95,7 +96,7 @@ export function nativeEvents(
         ].every((v) => Number.isSafeInteger(v) && v >= 0)
       )
         continue;
-      const terminal = ["complete", "cancelled", "incomplete"].includes(
+      const terminal = ["complete", "cancelled", "incomplete", "stopped-with-progress"].includes(
         missionPhase,
       );
       const workflowRunId = "native-" + missionId;
