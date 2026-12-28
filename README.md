@@ -95,6 +95,8 @@ launchctl bootout gui/$(id -u)/com.t3workflow.t3-relay
 tail -f ~/Library/Logs/t3-relay.log
 ```
 
-### Supervised Game Lab pilot
+### Supervised thread-native Missions
 
-After the kit creates its Mission database, point T3_NATIVE_MISSION_DB at the absolute path to ~/.local/state/t3-thread-missions/missions.db and configure an explicit Game Lab project route to the enriched Board and routine. Leave the variable unset to disable. Keep the file readable while enabled. The relay reads the latest sanitized snapshot and suppresses ordinary registered parent and child events. Only blocked and terminal revisions reach the routine. A native- prefix on workflowRunId identifies a synthetic Board group. Use the parent conversation for control. No workflow runs for that group.
+After the kit creates its Mission database, point T3_NATIVE_MISSION_DB at the absolute path to ~/.local/state/t3-thread-missions/missions.db. Configure an explicit route to the enriched Board and routine for each project that runs Missions, in any repository. Leave the variable unset to disable. Keep the file readable while enabled.
+
+The relay reads the latest sanitized snapshot and suppresses ordinary registered parent and child events. Only blocked and terminal revisions reach the routine. The exception is `pr.watch_wake`, which still reaches the project's routine so a merged `pr-safe` pull request can start the next roadmap item. Terminal snapshots can carry the roadmap `itemId`, publish mode, pull request, compare link, SHAs and QA counters. The relay omits any of these that fail validation. A native- prefix on workflowRunId identifies a synthetic Board group. Use the parent conversation for control. No workflow runs for that group.

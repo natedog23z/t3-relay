@@ -537,11 +537,18 @@ export class T3Relay {
 
     try {
       const file = process.env.T3_NATIVE_MISSION_DB;
+      // Route first so suppressed Mission threads still teach the router their project.
+      let decision = this.router.route(outbound);
       if (file && nativeThread(file, outbound.data)) {
+        // A pr-safe Mission ends before its owner merges, so the PR wake is the only signal that
+        // can continue the roadmap. It goes to mapped routines alone, whose forwarder strips text.
+        if (outbound.type === "pr.watch_wake" && decision.reason !== "default") {
+          const routines = decision.targets.filter((name) => this.routineTargets.has(name));
+          this.dispatcher.dispatch(outbound, routines, { groupKey: decision.projectId });
+        }
         this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
         return true;
       }
-      let decision = this.router.route(outbound);
       const identity = await this.enricher.classify(outbound, signal);
       const accepted: string[] = [];
       if (identity?.workflow === "run-mission") {
