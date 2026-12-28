@@ -544,7 +544,9 @@ export class T3Relay {
         // can continue the roadmap. It goes to mapped routines alone, whose forwarder strips text.
         if (outbound.type === "pr.watch_wake" && decision.reason !== "default") {
           const routines = decision.targets.filter((name) => this.routineTargets.has(name));
-          this.dispatcher.dispatch(outbound, routines, { groupKey: decision.projectId });
+          if (routines.length > 0) {
+            this.dispatcher.dispatch(outbound, routines, { groupKey: decision.projectId });
+          }
         }
         this.state.recordDelivered(eventType, occurrence.eventId, occurrence.cursor);
         return true;

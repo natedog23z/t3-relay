@@ -291,7 +291,7 @@ test("terminal Missions reach the Board and the workflow-filtered routine with m
     expect(routine).toHaveLength(0);
 
     db.put({
-      ...base, ...metadata, missionRevision: 2, missionPhase: "ready-for-owner", workflowStatus: "completed",
+      ...base, ...metadata, missionSha: SHA_A, missionRevision: 2, missionPhase: "ready-for-owner", workflowStatus: "completed",
       title: "private brief", followUpIssues: ["private issue"],
     });
     await sync();
@@ -299,20 +299,30 @@ test("terminal Missions reach the Board and the workflow-filtered routine with m
     expect(board).toHaveLength(2);
     expect(board[1]).toMatchObject({
       type: "workflow.run_ended",
-      data: { ...metadata, repo: "acme/store.front", outcome: "ready-for-owner" },
+      data: { ...metadata, missionSha: SHA_A, repo: "acme/store.front", outcome: "ready-for-owner" },
     });
     expect(routine).toHaveLength(1);
     expect(routine[0]).toMatchObject({ type: "workflow.run_ended", eventId: "native-orbit:2" });
     expect(routine[0]!.data).toEqual({
       projectId: "mcp:project-alpha", workflowRunId: "native-orbit", workflow: "run-mission",
-      outcome: "ready-for-owner", ...metadata,
+      outcome: "ready-for-owner", missionSha: SHA_A, ...metadata,
     });
+
+    // Cross-repo PR/compare URLs are omitted instead of forwarded.
+    db.put({
+      ...base, missionRevision: 3, missionPhase: "landed", workflowStatus: "completed",
+      prUrl: "https://github.com/other/repo/pull/99",
+      compareUrl: `https://github.com/other/repo/compare/${SHA_A}...${SHA_B}`,
+    });
+    await sync();
+    expect(board[2]!.data).not.toHaveProperty("prUrl");
+    expect(board[2]!.data).not.toHaveProperty("compareUrl");
 
     // An unmapped project never falls back to the default targets.
     db.put({ ...base, missionId: "elsewhere", projectId: "mcp:project-beta", missionPhase: "landed" });
     await sync();
-    expect(board).toHaveLength(2);
-    expect(routine).toHaveLength(1);
+    expect(board).toHaveLength(3);
+    expect(routine).toHaveLength(2);
     expect(JSON.stringify([board, routine])).not.toContain("private");
   }));
 

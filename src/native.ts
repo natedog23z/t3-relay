@@ -32,15 +32,19 @@ const intBetween = (min: number, max: number) => (v: unknown) =>
   Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max;
 
 // Optional public metadata. An invalid value is omitted without dropping the event.
-const OPTIONAL_FIELDS: Readonly<Record<string, (v: unknown) => boolean>> = {
+const OPTIONAL_FIELDS: Readonly<Record<string, (v: unknown, repo: string) => boolean>> = {
   missionSha: matches(SHA_RE),
   publishMode: matches(/^(candidate|trunk|pr-safe|pr-auto)$/),
   itemId: matches(/^[A-Za-z0-9._-]{1,64}$/),
   prNumber: intBetween(1, Number.MAX_SAFE_INTEGER),
-  prUrl: matches(/^https:\/\/github\.com\/[\w-]{1,39}\/[\w.-]{1,100}\/pull\/\d+$/),
-  compareUrl: matches(
-    /^https:\/\/github\.com\/[\w-]{1,39}\/[\w.-]{1,100}\/compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}$/,
-  ),
+  prUrl: (v, repo) =>
+    typeof v === "string" &&
+    /^https:\/\/github\.com\/[\w-]{1,39}\/[\w.-]{1,100}\/pull\/\d+$/.test(v) &&
+    v.startsWith(`https://github.com/${repo}/pull/`),
+  compareUrl: (v, repo) =>
+    typeof v === "string" &&
+    /^https:\/\/github\.com\/[\w-]{1,39}\/[\w.-]{1,100}\/compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}$/.test(v) &&
+    v.startsWith(`https://github.com/${repo}/compare/`),
   publishedSha: matches(SHA_RE),
   mergeSha: matches(SHA_RE),
   qaRounds: intBetween(0, 3),
@@ -157,7 +161,7 @@ export function nativeEvents(
           outcome: terminal ? missionPhase : undefined,
           ...Object.fromEntries(
             Object.entries(OPTIONAL_FIELDS)
-              .filter(([key, valid]) => valid(d[key]))
+              .filter(([key, valid]) => valid(d[key], repo))
               .map(([key]) => [key, d[key]]),
           ),
         },

@@ -27,6 +27,7 @@ export const SAFE_DATA_KEYS = [
   "prNumber",
   "prUrl",
   "headSha",
+  "missionSha",
   "publishMode",
   "itemId",
   "compareUrl",
