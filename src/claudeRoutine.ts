@@ -12,8 +12,8 @@ import {
 export const RELAY_BATCH_TYPE = "relay.batch";
 
 /**
- * The only `data` keys a Claude routine ever sees. Each value must be a scalar ID / enum (or, for
- * affectedEventTypes, a list of them). Free text such as PR comments, commit messages, titles,
+ * The only `data` keys a Claude routine ever sees. Each value must be a scalar ID, enum or flag (or,
+ * for affectedEventTypes, a list of them). Free text such as PR comments, commit messages, titles,
  * user messages or transcripts is never forwarded: the routine re-reads anything it needs through
  * its own tools, so a prompt-injection string in T3 or GitHub cannot ride into the fire text.
  */
@@ -27,6 +27,15 @@ export const SAFE_DATA_KEYS = [
   "prNumber",
   "prUrl",
   "headSha",
+  "missionSha",
+  "publishMode",
+  "itemId",
+  "compareUrl",
+  "publishedSha",
+  "mergeSha",
+  "qaRounds",
+  "qaCapped",
+  "followUpCount",
   "phase",
   "reason",
   "affectedEventTypes",
@@ -39,15 +48,18 @@ export const SAFE_DATA_KEYS = [
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:\-\/#%+=@]{1,512}$/;
 const MAX_LIST_ITEMS = 50;
 
-function safeScalar(value: unknown): string | number | undefined {
+type SafeScalar = string | number | boolean;
+
+function safeScalar(value: unknown): SafeScalar | undefined {
+  if (typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
   if (typeof value === "string" && SAFE_TOKEN_RE.test(value)) return value;
   return undefined;
 }
 
-function safeValue(value: unknown): string | number | Array<string | number> | undefined {
+function safeValue(value: unknown): SafeScalar | SafeScalar[] | undefined {
   if (Array.isArray(value)) {
-    const out: Array<string | number> = [];
+    const out: SafeScalar[] = [];
     for (const item of value.slice(0, MAX_LIST_ITEMS)) {
       const v = safeScalar(item);
       if (v !== undefined) out.push(v);
